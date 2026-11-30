@@ -44,9 +44,9 @@ class InitConfigAction : DumbAwareAction() {
 
     companion object {
         fun runForRepo(project: Project, repoRoot: Path, repoLabel: String?) {
-            val configPath = repoRoot.resolve(FlowConfig.CONFIG_FILENAME)
-            if (Files.isRegularFile(configPath)) {
-                openConfigInEditor(project, configPath)
+            val existingConfigPath = FlowConfig.resolveReadPath(repoRoot)
+            if (existingConfigPath != null) {
+                openConfigInEditor(project, existingConfigPath)
                 return
             }
 
@@ -69,13 +69,13 @@ class InitConfigAction : DumbAwareAction() {
                             "운영 직행 (${detected.masterBranch} 바로 반영)"
                         }
                         val dialogTitle = if (repoLabel != null) {
-                            "GitLane [$repoLabel] — 설정 (.gitlane.json)"
+                            "GitLane [$repoLabel] — 설정 (.git/gitlane.json)"
                         } else {
-                            "GitLane — 설정 (.gitlane.json)"
+                            "GitLane — 설정 (.git/gitlane.json)"
                         }
                         val choiceIndex = Messages.showDialog(
                             project,
-                            "${FlowConfig.CONFIG_FILENAME} 파일이 없습니다.\n자동 감지 추천: $detectedDesc\n\n생성할 워크플로우 모드를 선택하세요.",
+                            ".git/${FlowConfig.LOCAL_CONFIG_FILENAME} 파일이 없습니다.\n자동 감지 추천: $detectedDesc\n\n생성할 워크플로우 모드를 선택하세요.",
                             dialogTitle,
                             arrayOf(
                                 "자동 감지 추천으로 생성",
@@ -98,7 +98,7 @@ class InitConfigAction : DumbAwareAction() {
                         IntelliJGitSupport.refreshIdeState(project, repoRoot)
                         IntelliJGitSupport.notify(
                             project,
-                            "${FlowConfig.CONFIG_FILENAME} 설정 파일을 생성했습니다.",
+                            ".git/${FlowConfig.LOCAL_CONFIG_FILENAME} 설정 파일을 생성했습니다.",
                             NotificationType.INFORMATION,
                             repoLabel,
                         )

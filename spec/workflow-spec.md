@@ -23,9 +23,10 @@
 
 ## 2. 설정 우선순위
 
-1. 저장소 루트의 `.gitlane.json` (최우선)
-2. IDE 확장/플러그인 설정 (`gitlane.*`)
-3. 기본값:
+1. 저장소 `.git/gitlane.json` (최우선 — 워킹 트리에 노출되지 않는 로컬 저장소 설정; worktree는 공통 gitdir 기준)
+2. 저장소 루트의 `.gitlane.json` (기존 파일 읽기 전용 하위 호환)
+3. IDE 확장/플러그인 설정 (`gitlane.*`)
+4. 기본값:
    * `useDevelopBranch`: `true`
    * `developBranch`: `"develop"`
    * `masterBranch`: `"master"`
@@ -171,17 +172,17 @@
   * 현재 열린 편집기 파일이 속한 저장소(중첩 시 가장 깊은 경로 매칭, 없으면 마지막 선택 저장소 → 첫 저장소)를 활성 저장소로 표시합니다(`GitLane [<저장소>]: <브랜치> (+N)`).
   * 어느 저장소에서든 머지 충돌이 발생하면 경고 강조로 최우선 표시(`GitLane [<저장소>]: 머지 충돌 중 (+N)` 또는 `머지 충돌 M곳`)하며, 툴팁에 전체 저장소 목록과 상태를 한눈에 나열합니다.
 * **한 화면 저장소별 구분 메뉴 (2개 이상)**:
-  * 단일 QuickPick(VS Code) 또는 단일 액션 그룹 팝업/메뉴(IntelliJ) 안에 저장소별 구분선(`<저장소> · <상태>`)을 두고 각 저장소의 현재 상태(충돌 여부, 작업 브랜치 여부, `.gitlane.json` 설정)에 맞는 액션만 나열해 선택한 저장소에 바로 실행합니다.
+  * 단일 QuickPick(VS Code) 또는 단일 액션 그룹 팝업/메뉴(IntelliJ) 안에 저장소별 구분선(`<저장소> · <상태>`)을 두고 각 저장소의 현재 상태(충돌 여부, 작업 브랜치 여부, `.git/gitlane.json` 설정)에 맞는 액션만 나열해 선택한 저장소에 바로 실행합니다.
 
 ---
 
-## 7. 도구 및 설정 (`cleanupMergedBranches`, `.gitlane.json` 마법사)
+## 7. 도구 및 설정 (`cleanupMergedBranches`, `.git/gitlane.json` 마법사)
 
 * **완료된 작업 브랜치 일괄 정리 (`cleanupMergedBranches`)**:
   * 메뉴 최하단 `도구 / 설정` 구분선 아래에 1회 표시됩니다.
   * 현재 체크아웃 브랜치와 보호 브랜치(`develop`, `master`)를 제외하고, 로컬 보호 브랜치 중 하나에 이미 모든 커밋이 반영(`ahead == 0`)된 작업 브랜치만 후보로 나열합니다.
   * 다중 선택 체크박스(기본 전체 선택)로 선택한 브랜치만 안전 삭제(`git branch -d` + 원격 best-effort 삭제)합니다.
 * **저장소 설정 자동 감지 및 생성 (`initConfig` / IntelliJ `Settings → Tools → GitLane`)**:
-  * `.gitlane.json`이 이미 있으면 에디터에서 바로 엽니다.
-  * 없으면 저장소의 로컬/원격 `develop`, `master`, `main` 존재 여부를 자동 감지(`detectRecommendedConfig`)하여 2단계 모드 또는 운영 직행 모드(`useDevelopBranch: false`, `masterBranch: "main" | "master"`)를 추천하고 `.gitlane.json`을 생성합니다.
+  * `.git/gitlane.json`(또는 기존 루트 `.gitlane.json`)이 이미 있으면 에디터에서 바로 엽니다.
+  * 없으면 저장소의 로컬/원격 `develop`, `master`, `main` 존재 여부를 자동 감지(`detectRecommendedConfig`)하여 2단계 모드 또는 운영 직행 모드(`useDevelopBranch: false`, `masterBranch: "main" | "master"`)를 추천하고 `.git/gitlane.json`을 생성합니다.
   * IntelliJ에서는 **Settings → Tools → GitLane** 네이티브 설정 UI(`GitLaneConfigurable`)에서도 저장소별 설정 편집 및 `브랜치 자동 감지`를 제공합니다.

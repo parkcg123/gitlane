@@ -49,9 +49,63 @@ data class FlowConfig(
 
     companion object {
         const val CONFIG_FILENAME = ".gitlane.json"
+        const val LOCAL_CONFIG_FILENAME = "gitlane.json"
+
+        fun resolveGitCommonDir(repoRoot: Path): Path? {
+            return try {
+                val dotGit = repoRoot.resolve(".git")
+                if (Files.isDirectory(dotGit)) {
+                    return dotGit
+                }
+                if (Files.isRegularFile(dotGit)) {
+                    val gitDirLine = Files.readAllLines(dotGit, StandardCharsets.UTF_8)
+                        .firstOrNull { it.trim().startsWith("gitdir:", ignoreCase = true) }
+                        ?: return null
+                    val rawGitDir = gitDirLine.substringAfter(':').trim()
+                    if (rawGitDir.isEmpty()) {
+                        return null
+                    }
+                    val gitDir = repoRoot.resolve(rawGitDir).normalize()
+                    val commonDirFile = gitDir.resolve("commondir")
+                    if (Files.isRegularFile(commonDirFile)) {
+                        val rawCommonDir = Files.readString(commonDirFile, StandardCharsets.UTF_8).trim()
+                        if (rawCommonDir.isNotEmpty()) {
+                            val commonDir = gitDir.resolve(rawCommonDir).normalize()
+                            if (Files.isDirectory(commonDir)) {
+                                return commonDir
+                            }
+                        }
+                    }
+                    if (Files.isDirectory(gitDir)) {
+                        return gitDir
+                    }
+                }
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun resolveWritePath(repoRoot: Path): Path {
+            val gitDir = resolveGitCommonDir(repoRoot)
+            return gitDir?.resolve(LOCAL_CONFIG_FILENAME) ?: repoRoot.resolve(CONFIG_FILENAME)
+        }
+
+        fun resolveReadPath(repoRoot: Path): Path? {
+            val localPath = resolveGitCommonDir(repoRoot)?.resolve(LOCAL_CONFIG_FILENAME)
+            if (localPath != null && Files.isRegularFile(localPath)) {
+                return localPath
+            }
+            val legacyPath = repoRoot.resolve(CONFIG_FILENAME)
+            if (Files.isRegularFile(legacyPath)) {
+                return legacyPath
+            }
+            return null
+        }
 
         fun writeToRepo(repoRoot: Path, config: FlowConfig): Path {
-            val target = repoRoot.resolve(CONFIG_FILENAME)
+            val target = resolveWritePath(repoRoot)
+            target.parent?.let { Files.createDirectories(it) }
             Files.writeString(target, config.toPrettyJson(), StandardCharsets.UTF_8)
             return target
         }
@@ -59,9 +113,11 @@ data class FlowConfig(
         fun loadFromRepo(repoRoot: Path): FlowConfig = loadWithWarning(repoRoot).config
 
         fun loadWithWarning(repoRoot: Path): LoadedFlowConfig {
-            val configPath = repoRoot.resolve(CONFIG_FILENAME)
-            if (!Files.isRegularFile(configPath)) {
-                return LoadedFlowConfig(FlowConfig())
+            val configPath = resolveReadPath(repoRoot) ?: return LoadedFlowConfig(FlowConfig())
+            val displayName = if (configPath.fileName?.toString() == LOCAL_CONFIG_FILENAME) {
+                ".git/$LOCAL_CONFIG_FILENAME"
+            } else {
+                CONFIG_FILENAME
             }
 
             return try {
@@ -70,7 +126,7 @@ data class FlowConfig(
                 if (parsed !is Map<*, *>) {
                     return LoadedFlowConfig(
                         config = FlowConfig(),
-                        warning = "$CONFIG_FILENAME 형식이 올바른 JSON 객체가 아닙니다. 기본 설정을 사용합니다.",
+                        warning = "$displayName 형식이 올바른 JSON 객체가 아닙니다. 기본 설정을 사용합니다.",
                     )
                 }
                 LoadedFlowConfig(config = mergeFromMap(FlowConfig(), parsed))
@@ -78,7 +134,7 @@ data class FlowConfig(
                 val detail = e.message ?: e::class.java.simpleName
                 LoadedFlowConfig(
                     config = FlowConfig(),
-                    warning = "$CONFIG_FILENAME 파일을 읽는 중 오류가 발생했습니다 ($detail). 기본 설정을 사용합니다.",
+                    warning = "$displayName 파일을 읽는 중 오류가 발생했습니다 ($detail). 기본 설정을 사용합니다.",
                 )
             }
         }

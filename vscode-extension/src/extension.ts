@@ -2,7 +2,13 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { ConflictManagerPanel } from './conflictPanel';
-import { CONFIG_FILENAME, FlowConfig, loadRepoConfig } from './config';
+import {
+  FlowConfig,
+  LOCAL_CONFIG_FILENAME,
+  loadRepoConfig,
+  resolveRepoConfigReadPath,
+  resolveRepoConfigWritePath,
+} from './config';
 import { GitClient, GitError } from './git';
 import { isProtectedBranch, sanitizeTaskName, validateTaskName } from './naming';
 import {
@@ -746,9 +752,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const initOrOpenConfig = async (repo: DiscoveredRepo, isMultiRepo: boolean): Promise<void> => {
     setLastRoot(repo.root);
-    const configPath = path.join(repo.root, CONFIG_FILENAME);
-    if (fs.existsSync(configPath)) {
-      await vscode.window.showTextDocument(vscode.Uri.file(configPath), { preview: false });
+    const existingConfigPath = resolveRepoConfigReadPath(repo.root);
+    if (existingConfigPath) {
+      await vscode.window.showTextDocument(vscode.Uri.file(existingConfigPath), { preview: false });
       return;
     }
 
@@ -766,7 +772,7 @@ export function activate(context: vscode.ExtensionContext): void {
       {
         label: '$(sparkle) 자동 감지 추천 설정으로 생성',
         description: detectedDesc,
-        detail: '현재 저장소의 브랜치 구성을 감지해 .gitlane.json 파일을 생성합니다.',
+        detail: `현재 저장소의 브랜치 구성을 감지해 .git/${LOCAL_CONFIG_FILENAME} 파일을 생성합니다.`,
         config: detected,
       },
       {
@@ -788,19 +794,23 @@ export function activate(context: vscode.ExtensionContext): void {
     ];
 
     const picked = await vscode.window.showQuickPick(presetItems, {
-      title: isMultiRepo ? `GitLane [${repo.label}] — 설정 (.gitlane.json)` : 'GitLane — 설정 (.gitlane.json)',
-      placeHolder: '.gitlane.json 파일이 없습니다. 생성할 워크플로우 모드를 선택하세요',
+      title: isMultiRepo
+        ? `GitLane [${repo.label}] — 설정 (.git/${LOCAL_CONFIG_FILENAME})`
+        : `GitLane — 설정 (.git/${LOCAL_CONFIG_FILENAME})`,
+      placeHolder: `.git/${LOCAL_CONFIG_FILENAME} 파일이 없습니다. 생성할 워크플로우 모드를 선택하세요`,
       ignoreFocusOut: true,
     });
     if (!picked?.config) {
       return;
     }
 
-    fs.writeFileSync(configPath, `${JSON.stringify(picked.config, null, 2)}\n`, 'utf8');
-    await vscode.window.showTextDocument(vscode.Uri.file(configPath), { preview: false });
+    const targetPath = resolveRepoConfigWritePath(repo.root);
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, `${JSON.stringify(picked.config, null, 2)}\n`, 'utf8');
+    await vscode.window.showTextDocument(vscode.Uri.file(targetPath), { preview: false });
     await refreshGitUi(statusBar, conflictPanel, getLastRoot, onGitActivated);
     const prefix = isMultiRepo ? `[${repo.label}] ` : '';
-    void vscode.window.showInformationMessage(`${prefix}${CONFIG_FILENAME} 설정 파일을 생성했습니다.`);
+    void vscode.window.showInformationMessage(`${prefix}.git/${LOCAL_CONFIG_FILENAME} 설정 파일을 생성했습니다.`);
   };
 
   const openMenuForSingleRepo = async (repo: DiscoveredRepo): Promise<void> => {
@@ -925,7 +935,7 @@ export function activate(context: vscode.ExtensionContext): void {
             },
           },
           {
-            label: '$(gear) 설정 (.gitlane.json)',
+            label: `$(gear) 설정 (.git/${LOCAL_CONFIG_FILENAME})`,
             description: '저장소 설정 파일 생성 또는 열기',
             run: async () => {
               await initOrOpenConfig(repo, false);
@@ -1104,7 +1114,7 @@ export function activate(context: vscode.ExtensionContext): void {
           ),
       },
       {
-        label: `$(gear) [${targetForTools.label}] 설정 (.gitlane.json)`,
+        label: `$(gear) [${targetForTools.label}] 설정 (.git/${LOCAL_CONFIG_FILENAME})`,
         description: '저장소 설정 파일 생성 또는 열기',
         run: () => initOrOpenConfig(targetForTools, true),
       }

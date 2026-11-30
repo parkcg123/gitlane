@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
@@ -58,5 +59,53 @@ class FlowConfigTest {
         val nonObject = FlowConfig.loadWithWarning(tempDir)
         assertNotNull(nonObject.warning)
         assertEquals(FlowConfig(), nonObject.config)
+    }
+
+    @Test
+    fun `writes to dot git gitlane json and prioritizes it over legacy root config`(@TempDir tempDir: Path) {
+        val dotGit = tempDir.resolve(".git")
+        Files.createDirectories(dotGit)
+
+        Files.writeString(
+            tempDir.resolve(FlowConfig.CONFIG_FILENAME),
+            """{"useDevelopBranch": true, "masterBranch": "legacy-master", "remote": "legacy"}""",
+        )
+
+        val written = FlowConfig.writeToRepo(
+            tempDir,
+            FlowConfig(useDevelopBranch = false, masterBranch = "main", remote = "origin"),
+        )
+        assertEquals(dotGit.resolve(FlowConfig.LOCAL_CONFIG_FILENAME), written)
+        assertTrue(Files.isRegularFile(written))
+
+        val loaded = FlowConfig.loadWithWarning(tempDir)
+        assertNull(loaded.warning)
+        assertFalse(loaded.config.useDevelopBranch)
+        assertEquals("main", loaded.config.masterBranch)
+        assertEquals("origin", loaded.config.remote)
+    }
+
+    @Test
+    fun `resolves worktree gitdir and commondir for config path`(@TempDir tempDir: Path) {
+        val mainRepo = tempDir.resolve("main-repo")
+        val commonGitDir = mainRepo.resolve(".git")
+        val worktreeGitDir = commonGitDir.resolve("worktrees/wt1")
+        Files.createDirectories(worktreeGitDir)
+
+        val worktreeRoot = tempDir.resolve("wt1")
+        Files.createDirectories(worktreeRoot)
+        Files.writeString(worktreeRoot.resolve(".git"), "gitdir: $worktreeGitDir\n")
+        Files.writeString(worktreeGitDir.resolve("commondir"), "../..\n")
+
+        val written = FlowConfig.writeToRepo(
+            worktreeRoot,
+            FlowConfig(useDevelopBranch = false, masterBranch = "main"),
+        )
+        assertEquals(commonGitDir.normalize().resolve(FlowConfig.LOCAL_CONFIG_FILENAME), written)
+
+        val loaded = FlowConfig.loadWithWarning(worktreeRoot)
+        assertNull(loaded.warning)
+        assertFalse(loaded.config.useDevelopBranch)
+        assertEquals("main", loaded.config.masterBranch)
     }
 }

@@ -3,7 +3,14 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
-import { CONFIG_FILENAME, DEFAULT_FLOW_CONFIG, loadRepoConfig } from '../src/config';
+import {
+  CONFIG_FILENAME,
+  DEFAULT_FLOW_CONFIG,
+  LOCAL_CONFIG_FILENAME,
+  loadRepoConfig,
+  resolveRepoConfigReadPath,
+  resolveRepoConfigWritePath,
+} from '../src/config';
 import {
   buildTaskBranchName,
   formatLocalDate,
@@ -119,6 +126,50 @@ describe('loadRepoConfig', () => {
       assert.ok(malformed.warning);
       assert.equal(malformed.config.remote, 'upstream');
       assert.equal(malformed.config.developBranch, DEFAULT_FLOW_CONFIG.developBranch);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers .git/gitlane.json over legacy root .gitlane.json and resolves worktrees', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitlane-gitdir-'));
+    try {
+      const dotGit = path.join(tmpDir, '.git');
+      fs.mkdirSync(dotGit, { recursive: true });
+
+      assert.equal(resolveRepoConfigWritePath(tmpDir), path.join(dotGit, LOCAL_CONFIG_FILENAME));
+      assert.equal(resolveRepoConfigReadPath(tmpDir), undefined);
+
+      fs.writeFileSync(
+        path.join(tmpDir, CONFIG_FILENAME),
+        JSON.stringify({ useDevelopBranch: true, masterBranch: 'legacy-master' }),
+        'utf8'
+      );
+      assert.equal(resolveRepoConfigReadPath(tmpDir), path.join(tmpDir, CONFIG_FILENAME));
+
+      fs.writeFileSync(
+        path.join(dotGit, LOCAL_CONFIG_FILENAME),
+        JSON.stringify({ useDevelopBranch: false, masterBranch: 'main' }),
+        'utf8'
+      );
+      assert.equal(resolveRepoConfigReadPath(tmpDir), path.join(dotGit, LOCAL_CONFIG_FILENAME));
+
+      const loaded = loadRepoConfig(tmpDir);
+      assert.equal(loaded.warning, undefined);
+      assert.equal(loaded.config.useDevelopBranch, false);
+      assert.equal(loaded.config.masterBranch, 'main');
+
+      const wtDir = path.join(tmpDir, 'wt1');
+      const wtGitDir = path.join(dotGit, 'worktrees', 'wt1');
+      fs.mkdirSync(wtDir, { recursive: true });
+      fs.mkdirSync(wtGitDir, { recursive: true });
+      fs.writeFileSync(path.join(wtDir, '.git'), `gitdir: ${wtGitDir}\n`, 'utf8');
+      fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n', 'utf8');
+
+      assert.equal(resolveRepoConfigWritePath(wtDir), path.join(dotGit, LOCAL_CONFIG_FILENAME));
+      const wtLoaded = loadRepoConfig(wtDir);
+      assert.equal(wtLoaded.config.useDevelopBranch, false);
+      assert.equal(wtLoaded.config.masterBranch, 'main');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

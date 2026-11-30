@@ -96,8 +96,8 @@
 
         <action id="GitLane.InitConfig"
                 class="io.github.parkcg123.gitlane.actions.InitConfigAction"
-                text="설정 (.gitlane.json)"
-                description="저장소의 .gitlane.json 설정 파일을 생성하거나 엽니다."/>
+                text="설정 (.git/gitlane.json)"
+                description="저장소의 .git/gitlane.json 설정 파일을 생성하거나 엽니다."/>
 
         <group id="GitLane.ActionGroup"
                class="io.github.parkcg123.gitlane.actions.GitLaneActionGroup"

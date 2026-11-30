@@ -92,7 +92,7 @@
       },
       {
         "command": "gitlane.initConfig",
-        "title": "GitLane: 설정 (.gitlane.json)",
+        "title": "GitLane: 설정 (.git/gitlane.json)",
         "icon": "$(gear)"
       }
     ],

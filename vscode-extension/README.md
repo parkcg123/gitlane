@@ -23,7 +23,7 @@ develop (Staging) ──[① Start Task]──▶ YYYYMMDD_task (Feature Branch)
 3. **Delete Task Branch (`gitlane.deleteTaskBranch` & `gitlane.cleanupMergedBranches`)**: Safely deletes merged task branches (`-d`), warns before force-deleting (`-D`) unmerged branches, and supports bulk cleanup of already-merged task branches.
 4. **③ Release to master (`gitlane.releaseToMaster`)**: Syncs `develop` and `master`, previews up to 5 ahead commits, merges into `master`, pushes, and optionally switches back to `develop`.
 5. **Multi-Repository Support (`v0.4.0`)**: Automatically discovers multi-root workspaces, nested `.git` subdirectories, and submodules/worktrees, showing a **unified Status Bar** (`GitLane [repo]: branch (+N)`) and a **single-screen separator-grouped QuickPick menu**.
-6. **Configuration Wizard (`gitlane.initConfig`)**: Auto-detects `develop`, `master`, and `main` branches to recommend and generate `.gitlane.json` (or opens it directly if present).
+6. **Configuration Wizard (`gitlane.initConfig`)**: Auto-detects `develop`, `master`, and `main` branches to recommend and generate `.git/gitlane.json` (or opens it directly if present).
 7. **Conflict Guardrail & Manager (`gitlane.openConflictManager`)**: Immediately stops on merge conflicts and opens an IntelliJ-style **Conflict Manager** panel with per-file resolution status, explicit branch-labeled one-click actions (`Keep target` / `Apply incoming`), VS Code 3-Way Merge Editor integration, **Complete Merge** (including multi-target continuation), and **Abort Merge**.
 
 ## Status Bar Indicators
@@ -37,9 +37,9 @@ develop (Staging) ──[① Start Task]──▶ YYYYMMDD_task (Feature Branch)
 | `develop` (`useDevelopBranch: true`) | `GitLane: develop (스테이지)` | Opens Workflow Menu |
 | Task branch | `GitLane: <branch-name>` | Opens Workflow Menu |
 
-## Repository Configuration (`.gitlane.json`)
+## Repository Configuration (`.git/gitlane.json`)
 
-Place `.gitlane.json` at your repository root to share identical rules across VS Code and IntelliJ IDEA (takes precedence over IDE settings):
+Settings are saved in `.git/gitlane.json` so your working tree stays clean (no unversioned files) while sharing identical rules across VS Code and IntelliJ IDEA (takes precedence over IDE settings; legacy root `.gitlane.json` is still read if present):
 
 ```json
 {

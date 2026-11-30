@@ -13,6 +13,7 @@ export interface FlowConfig {
 }
 
 export const CONFIG_FILENAME = '.gitlane.json';
+export const LOCAL_CONFIG_FILENAME = 'gitlane.json';
 
 export const DEFAULT_FLOW_CONFIG: FlowConfig = {
   useDevelopBranch: true,
@@ -71,8 +72,71 @@ function mergePartialConfig(
   };
 }
 
+export function resolveGitCommonDir(repoRoot: string): string | undefined {
+  try {
+    const dotGit = path.join(repoRoot, '.git');
+    if (!fs.existsSync(dotGit)) {
+      return undefined;
+    }
+    const stat = fs.statSync(dotGit);
+    if (stat.isDirectory()) {
+      return dotGit;
+    }
+    if (stat.isFile()) {
+      const content = fs.readFileSync(dotGit, 'utf8');
+      const gitDirLine = content
+        .split(/\r?\n/)
+        .find((line) => line.trim().toLowerCase().startsWith('gitdir:'));
+      if (!gitDirLine) {
+        return undefined;
+      }
+      const rawGitDir = gitDirLine.slice(gitDirLine.indexOf(':') + 1).trim();
+      if (!rawGitDir) {
+        return undefined;
+      }
+      const gitDir = path.resolve(repoRoot, rawGitDir);
+      const commonDirFile = path.join(gitDir, 'commondir');
+      if (fs.existsSync(commonDirFile) && fs.statSync(commonDirFile).isFile()) {
+        const rawCommonDir = fs.readFileSync(commonDirFile, 'utf8').trim();
+        if (rawCommonDir) {
+          const commonDir = path.resolve(gitDir, rawCommonDir);
+          if (fs.existsSync(commonDir) && fs.statSync(commonDir).isDirectory()) {
+            return commonDir;
+          }
+        }
+      }
+      if (fs.existsSync(gitDir) && fs.statSync(gitDir).isDirectory()) {
+        return gitDir;
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveRepoConfigWritePath(repoRoot: string): string {
+  const gitDir = resolveGitCommonDir(repoRoot);
+  return gitDir ? path.join(gitDir, LOCAL_CONFIG_FILENAME) : path.join(repoRoot, CONFIG_FILENAME);
+}
+
+export function resolveRepoConfigReadPath(repoRoot: string): string | undefined {
+  const gitDir = resolveGitCommonDir(repoRoot);
+  if (gitDir) {
+    const localPath = path.join(gitDir, LOCAL_CONFIG_FILENAME);
+    if (fs.existsSync(localPath) && fs.statSync(localPath).isFile()) {
+      return localPath;
+    }
+  }
+  const legacyPath = path.join(repoRoot, CONFIG_FILENAME);
+  if (fs.existsSync(legacyPath) && fs.statSync(legacyPath).isFile()) {
+    return legacyPath;
+  }
+  return undefined;
+}
+
 /**
- * Loads repository configuration from `.gitlane.json` (highest priority),
+ * Loads repository configuration from `.git/gitlane.json` (or legacy `.gitlane.json`),
  * falling back to IDE overrides and built-in defaults.
  */
 export function loadRepoConfig(
@@ -83,10 +147,13 @@ export function loadRepoConfig(
     ? mergePartialConfig(DEFAULT_FLOW_CONFIG, ideOverrides)
     : { ...DEFAULT_FLOW_CONFIG };
 
-  const configPath = path.join(repoRoot, CONFIG_FILENAME);
-  if (!fs.existsSync(configPath)) {
+  const configPath = resolveRepoConfigReadPath(repoRoot);
+  if (!configPath) {
     return { config: withIde };
   }
+
+  const displayName =
+    path.basename(configPath) === LOCAL_CONFIG_FILENAME ? `.git/${LOCAL_CONFIG_FILENAME}` : CONFIG_FILENAME;
 
   try {
     const raw = fs.readFileSync(configPath, 'utf8');
@@ -94,7 +161,7 @@ export function loadRepoConfig(
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return {
         config: withIde,
-        warning: `${CONFIG_FILENAME} 형식이 올바른 JSON 객체가 아닙니다. 기본 설정을 사용합니다.`,
+        warning: `${displayName} 형식이 올바른 JSON 객체가 아닙니다. 기본 설정을 사용합니다.`,
       };
     }
 
@@ -105,7 +172,7 @@ export function loadRepoConfig(
     const message = err instanceof Error ? err.message : String(err);
     return {
       config: withIde,
-      warning: `${CONFIG_FILENAME} 파일을 읽는 중 오류가 발생했습니다 (${message}). 기본 설정을 사용합니다.`,
+      warning: `${displayName} 파일을 읽는 중 오류가 발생했습니다 (${message}). 기본 설정을 사용합니다.`,
     };
   }
 }

@@ -67,9 +67,9 @@ gitlane/
   ```
   IntelliJ IDEA **Settings → Plugins → ⚙ → Install Plugin from Disk...** 에서 생성된 `.zip` 파일을 선택하고 IDE를 재시작합니다.
 
-## 저장소별 공통 설정 (`.gitlane.json`)
+## 저장소별 공통 설정 (`.git/gitlane.json`)
 
-프로젝트 루트에 `.gitlane.json` 파일을 두면 두 IDE에서 동일한 규칙을 사용합니다 (IDE 설정보다 우선 적용).
+저장소의 `.git/gitlane.json`에 설정을 저장하면 워킹 트리를 오염시키지 않으면서(Unversioned 파일로 표시되지 않음) 두 IDE에서 동일한 규칙을 사용합니다 (IDE 설정보다 우선 적용, 기존 루트 `.gitlane.json`도 읽기 호환 지원).
 
 ```json
 {
@@ -85,7 +85,7 @@ gitlane/
 }
 ```
 
-> **`develop` 없이 `master`(또는 `main`)로 바로 병합**하려면 `.gitlane.json`에 `"useDevelopBranch": false`를 추가하세요 (`"masterBranch": "main"` 등과 함께 사용 가능).
+> **`develop` 없이 `master`(또는 `main`)로 바로 병합**하려면 `.git/gitlane.json`에 `"useDevelopBranch": false`를 추가하세요 (`"masterBranch": "main"` 등과 함께 사용 가능).
 
 ## 개발 빌드 및 테스트
 

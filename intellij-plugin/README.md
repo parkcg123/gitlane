@@ -1,6 +1,6 @@
 # GitLane — IntelliJ IDEA Plugin
 
-VS Code 확장과 동일한 스펙(`../spec/workflow-spec.md`, `.gitlane.json`)을 따르는 IntelliJ Platform 2.x 플러그인입니다.
+VS Code 확장과 동일한 스펙(`../spec/workflow-spec.md`, `.git/gitlane.json`)을 따르는 IntelliJ Platform 2.x 플러그인입니다.
 
 ## 요구 환경
 
@@ -9,7 +9,7 @@ VS Code 확장과 동일한 스펙(`../spec/workflow-spec.md`, `.gitlane.json`)�
 
 ## 주요 구성
 
-* `io.github.parkcg123.gitlane.config.FlowConfig` — `.gitlane.json` 설정 및 유효성 검사 로더
+* `io.github.parkcg123.gitlane.config.FlowConfig` — `.git/gitlane.json` (및 기존 `.gitlane.json`) 설정 및 유효성 검사 로더
 * `io.github.parkcg123.gitlane.naming.BranchNamer` — 로컬 타임존 기반 `YYYYMMDD_작업명` 검증/생성
 * `io.github.parkcg123.gitlane.git.GitRunner` & `RepoDiscovery` — `GIT_TERMINAL_PROMPT=0` 기반 안전한 `git` 실행기 및 복합/중첩 저장소 자동 탐색
 * `io.github.parkcg123.gitlane.workflow.WorkflowEngine` — 사전 가드레일, 다중 대상(`develop` / `master` / `both`) 병합·배포, 단독 브랜치 삭제, 충돌 복구 상태 머신 및 `PersistentStateComponent` 기반 충돌 컨텍스트 저장

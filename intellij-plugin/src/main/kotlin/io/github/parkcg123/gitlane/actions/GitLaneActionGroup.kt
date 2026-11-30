@@ -143,8 +143,8 @@ class GitLaneActionGroup : ActionGroupCompat() {
         )
         result.add(
             object : DumbAwareAction(
-                "[${toolsRepo.label}] 설정 (.gitlane.json)",
-                "${toolsRepo.label}: .gitlane.json 설정 파일을 생성하거나 엽니다.",
+                "[${toolsRepo.label}] 설정 (.git/gitlane.json)",
+                "${toolsRepo.label}: .git/gitlane.json 설정 파일을 생성하거나 엽니다.",
                 null,
             ) {
                 override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
