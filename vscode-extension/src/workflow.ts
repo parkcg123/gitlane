@@ -27,7 +27,10 @@ export interface WorkflowResult {
 export interface WorkflowUI {
   promptStartBaseBranch(developBranch: string, masterBranch: string): Promise<StartBaseChoice>;
   promptTaskName(datePrefix: string): Promise<string | undefined>;
-  confirmDirtyStart(): Promise<'stash' | 'cancel'>;
+  promptDirtyStartStashMessage(
+    changedFiles: string[],
+    defaultMessage: string
+  ): Promise<string | undefined>;
   confirmPopStash(taskBranch: string): Promise<boolean>;
   confirmExistingBranch(branchName: string): Promise<'checkout' | 'cancel'>;
   promptMergeTarget(
@@ -136,6 +139,21 @@ export class WorkflowService {
     return false;
   }
 
+  private formatDirtyFilesPreview(files: string[], maxItems: number): string {
+    const preview = files
+      .slice(0, maxItems)
+      .map((file) => `- ${file}`)
+      .join('\n');
+    if (files.length > maxItems) {
+      return `${preview}\n- ... 외 ${files.length - maxItems}개`;
+    }
+    return preview;
+  }
+
+  private buildDirtyBlockedMessage(changedFiles: string[]): string {
+    return `커밋되지 않은 변경사항이 있습니다. 먼저 커밋하거나 Stash한 뒤 다시 시도해 주세요.\n감지된 항목:\n${this.formatDirtyFilesPreview(changedFiles, 5)}`;
+  }
+
   private async cleanupTaskBranch(taskBranch: string, force = false): Promise<void> {
     await this.git.deleteLocalBranch(taskBranch, force);
     if (
@@ -210,17 +228,30 @@ export class WorkflowService {
       baseBranch = baseChoice === 'master' ? this.config.masterBranch : this.config.developBranch;
     }
 
+    const originalBranch = await this.git.getCurrentBranch();
     let stashed = false;
-    if (await this.git.hasUncommittedChanges()) {
-      const dirtyChoice = await this.ui.confirmDirtyStart();
-      if (dirtyChoice === 'cancel') {
+    const changedFiles = await this.git.getUncommittedChanges();
+    if (changedFiles.length > 0) {
+      const date = formatLocalDate(this.nowProvider());
+      const defaultMessage = `gitlane: auto-stash (${originalBranch ?? 'HEAD'}, ${date})`;
+      const rawStashMessage = await this.ui.promptDirtyStartStashMessage(
+        changedFiles,
+        defaultMessage
+      );
+      if (rawStashMessage === undefined) {
         return { status: 'cancelled', message: '작업 시작을 취소했습니다.' };
       }
-      await this.git.stashPush('gitlane: auto-stash before startTask');
+      const stashMessage = rawStashMessage.trim() || defaultMessage;
+      const created = await this.git.stashPush(stashMessage);
+      if (!created) {
+        const preview = this.formatDirtyFilesPreview(changedFiles, 5);
+        const msg = `변경사항을 임시 저장(Stash)하지 못했습니다(예: 서브모듈 변경 등). Git 상태를 직접 확인한 뒤 다시 시도해 주세요.\n${preview}`;
+        await this.ui.showWarning(msg);
+        return { status: 'blocked', message: msg };
+      }
       stashed = true;
     }
 
-    const originalBranch = await this.git.getCurrentBranch();
     await this.syncBranch(baseBranch);
 
     const now = this.nowProvider();
@@ -407,8 +438,9 @@ export class WorkflowService {
       return { status: 'blocked', message: msg };
     }
 
-    if (await this.git.hasUncommittedChanges()) {
-      const msg = '커밋되지 않은 변경사항이 있습니다. 먼저 커밋하거나 Stash한 뒤 다시 시도해 주세요.';
+    const dirtyFiles = await this.git.getUncommittedChanges();
+    if (dirtyFiles.length > 0) {
+      const msg = this.buildDirtyBlockedMessage(dirtyFiles);
       await this.ui.showWarning(msg);
       return { status: 'blocked', message: msg };
     }
@@ -509,8 +541,9 @@ export class WorkflowService {
       return { status: 'blocked', message: msg };
     }
 
-    if (await this.git.hasUncommittedChanges()) {
-      const msg = '커밋되지 않은 변경사항이 있습니다. 먼저 커밋하거나 Stash한 뒤 다시 시도해 주세요.';
+    const dirtyFiles = await this.git.getUncommittedChanges();
+    if (dirtyFiles.length > 0) {
+      const msg = this.buildDirtyBlockedMessage(dirtyFiles);
       await this.ui.showWarning(msg);
       return { status: 'blocked', message: msg };
     }
@@ -597,8 +630,9 @@ export class WorkflowService {
       return { status: 'blocked', message: msg };
     }
 
-    if (await this.git.hasUncommittedChanges()) {
-      const msg = '커밋되지 않은 변경사항이 있습니다. 먼저 커밋하거나 Stash한 뒤 다시 시도해 주세요.';
+    const dirtyFiles = await this.git.getUncommittedChanges();
+    if (dirtyFiles.length > 0) {
+      const msg = this.buildDirtyBlockedMessage(dirtyFiles);
       await this.ui.showWarning(msg);
       return { status: 'blocked', message: msg };
     }

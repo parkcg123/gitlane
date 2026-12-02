@@ -201,9 +201,49 @@ export class GitClient {
     await this.runOrThrow(['add', '--', filePath]);
   }
 
+  async getUncommittedChanges(): Promise<string[]> {
+    const res = await this.runOrThrow(['status', '--porcelain=v1', '-z']);
+    if (res.stdout.length === 0) {
+      return [];
+    }
+    const tokens = res.stdout.split('\0');
+    const changes: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (token.length < 4) {
+        continue;
+      }
+      const xy = token.slice(0, 2);
+      const filePath = token.slice(3);
+      let displayPath = filePath;
+      if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+        const origPath = tokens[i + 1] ?? '';
+        i += 1;
+        if (origPath.length > 0) {
+          displayPath = `${origPath} -> ${filePath}`;
+        }
+      }
+      let label = '[수정]';
+      if (xy === '??') {
+        label = '[미추적]';
+      } else if (xy.includes('U') || xy === 'AA' || xy === 'DD') {
+        label = '[충돌]';
+      } else if (xy.includes('A')) {
+        label = '[추가]';
+      } else if (xy.includes('D')) {
+        label = '[삭제]';
+      } else if (xy.includes('R')) {
+        label = '[이름변경]';
+      } else if (xy.includes('C')) {
+        label = '[복사]';
+      }
+      changes.push(`${label} ${displayPath}`);
+    }
+    return changes;
+  }
+
   async hasUncommittedChanges(): Promise<boolean> {
-    const res = await this.runOrThrow(['status', '--porcelain']);
-    return res.stdout.trim().length > 0;
+    return (await this.getUncommittedChanges()).length > 0;
   }
 
   async hasRemote(remote: string): Promise<boolean> {
@@ -256,8 +296,20 @@ export class GitClient {
     await this.runOrThrow(['pull', '--ff-only', remote, branch]);
   }
 
-  async stashPush(message: string): Promise<void> {
+  private async getStashHeadOid(): Promise<string | null> {
+    const res = await this.runRaw(['rev-parse', '--verify', '-q', 'refs/stash']);
+    if (res.exitCode !== 0) {
+      return null;
+    }
+    const oid = res.stdout.trim();
+    return oid.length > 0 ? oid : null;
+  }
+
+  async stashPush(message: string): Promise<boolean> {
+    const before = await this.getStashHeadOid();
     await this.runOrThrow(['stash', 'push', '-u', '-m', message]);
+    const after = await this.getStashHeadOid();
+    return after !== null && after !== before;
   }
 
   async stashPop(): Promise<void> {

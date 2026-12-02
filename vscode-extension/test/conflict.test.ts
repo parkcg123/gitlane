@@ -84,8 +84,11 @@ class MockConflictUI implements WorkflowUI {
   async promptTaskName(): Promise<string | undefined> {
     return this.taskName;
   }
-  async confirmDirtyStart(): Promise<'stash' | 'cancel'> {
-    return 'stash';
+  async promptDirtyStartStashMessage(
+    _changedFiles: string[],
+    defaultMessage: string
+  ): Promise<string | undefined> {
+    return defaultMessage;
   }
   async confirmPopStash(): Promise<boolean> {
     return false;

@@ -73,10 +73,14 @@ class MockWorkflowUI implements WorkflowUI {
   warnings: string[] = [];
   errors: string[] = [];
   openedFiles: string[] = [];
+  lastDirtyFiles: string[] = [];
 
   onPromptStartBaseBranch: () => StartBaseChoice = () => 'develop';
   onPromptTaskName: (datePrefix: string) => string | undefined = () => 'login_fix';
-  onConfirmDirtyStart: () => 'stash' | 'cancel' = () => 'stash';
+  onPromptDirtyStartStashMessage: (changedFiles: string[], defaultMessage: string) => string | undefined = (
+    _changedFiles,
+    defaultMessage
+  ) => defaultMessage;
   onConfirmPopStash: () => boolean = () => false;
   onConfirmExistingBranch: () => 'checkout' | 'cancel' = () => 'checkout';
   onPromptMergeTarget: () => MergeTargetChoice = () => 'develop';
@@ -97,8 +101,12 @@ class MockWorkflowUI implements WorkflowUI {
     return this.onPromptTaskName(datePrefix);
   }
 
-  async confirmDirtyStart(): Promise<'stash' | 'cancel'> {
-    return this.onConfirmDirtyStart();
+  async promptDirtyStartStashMessage(
+    changedFiles: string[],
+    defaultMessage: string
+  ): Promise<string | undefined> {
+    this.lastDirtyFiles = changedFiles;
+    return this.onPromptDirtyStartStashMessage(changedFiles, defaultMessage);
   }
 
   async confirmPopStash(): Promise<boolean> {
@@ -206,22 +214,26 @@ describe('WorkflowService end-to-end git integration', () => {
     assert.equal(fs.existsSync(path.join(fixture.workDir, 'peer.txt')), true);
   });
 
-  it('startTask handles dirty working tree stash vs cancel', async () => {
+  it('startTask handles dirty working tree stash vs cancel and custom stash name', async () => {
     const { fixture, git, ui, service } = setup();
+    fs.writeFileSync(path.join(fixture.workDir, 'app.txt'), 'modified line\n', 'utf8');
     fs.writeFileSync(path.join(fixture.workDir, 'wip.txt'), 'dirty\n', 'utf8');
 
-    ui.onConfirmDirtyStart = () => 'cancel';
+    ui.onPromptDirtyStartStashMessage = () => undefined;
     const cancelled = await service.startTask();
     assert.equal(cancelled.status, 'cancelled');
     assert.equal(await git.hasUncommittedChanges(), true);
+    assert.ok(ui.lastDirtyFiles.includes('[수정] app.txt'));
+    assert.ok(ui.lastDirtyFiles.includes('[미추적] wip.txt'));
+    assert.equal(runGit(fixture.workDir, ['stash', 'list']), '');
 
-    ui.onConfirmDirtyStart = () => 'stash';
+    ui.onPromptDirtyStartStashMessage = () => 'wip: custom stash label';
     ui.onPromptTaskName = () => 'stashed_work';
     const started = await service.startTask();
     assert.equal(started.status, 'success');
     assert.equal(await git.getCurrentBranch(), '20261119_stashed_work');
     assert.equal(await git.hasUncommittedChanges(), false);
-    assert.ok(runGit(fixture.workDir, ['stash', 'list']).includes('auto-stash'));
+    assert.ok(runGit(fixture.workDir, ['stash', 'list']).includes('wip: custom stash label'));
   });
 
   it('mergeToDevelop (delete mode) merges with --no-ff, pushes origin/develop, and deletes task branch', async () => {
@@ -643,7 +655,7 @@ describe('WorkflowService end-to-end git integration', () => {
 
     fs.writeFileSync(path.join(fixture.workDir, 'app.txt'), 'dirty_to_pop\n', 'utf8');
     ui.onPromptTaskName = () => 'pop_stash_task';
-    ui.onConfirmDirtyStart = () => 'stash';
+    ui.onPromptDirtyStartStashMessage = (_files, defaultMessage) => defaultMessage;
     ui.onConfirmPopStash = () => true;
 
     const started = await service.startTask();
@@ -800,5 +812,16 @@ describe('WorkflowService end-to-end git integration', () => {
     const directRes = await directService.startTask();
     assert.equal(directRes.status, 'success');
     assert.equal(promptCount, 0);
+  });
+
+  it('mergeToDevelop dirty block message includes detected file names', async () => {
+    const { fixture, ui, service } = setup();
+    ui.onPromptTaskName = () => 'dirty_merge_msg';
+    assert.equal((await service.startTask()).status, 'success');
+
+    fs.writeFileSync(path.join(fixture.workDir, 'hidden_temp.txt'), 'temp\n', 'utf8');
+    const blocked = await service.mergeToDevelop();
+    assert.equal(blocked.status, 'blocked');
+    assert.ok(blocked.message.includes('[미추적] hidden_temp.txt'));
   });
 });

@@ -109,8 +109,46 @@ class GitRunner(private val repoRoot: Path) {
             .filter { it.isNotEmpty() }
     }
 
+    fun getUncommittedChanges(): List<String> {
+        val stdout = runOrThrow("status", "--porcelain=v1", "-z").stdout
+        if (stdout.isEmpty()) {
+            return emptyList()
+        }
+        val tokens = stdout.split('\u0000')
+        val changes = mutableListOf<String>()
+        var i = 0
+        while (i < tokens.size) {
+            val token = tokens[i]
+            i += 1
+            if (token.length < 4) {
+                continue
+            }
+            val xy = token.substring(0, 2)
+            val path = token.substring(3)
+            var displayPath = path
+            if (xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C') {
+                val origPath = tokens.getOrNull(i).orEmpty()
+                i += 1
+                if (origPath.isNotEmpty()) {
+                    displayPath = "$origPath -> $path"
+                }
+            }
+            val label = when {
+                xy == "??" -> "[미추적]"
+                xy.contains('U') || xy == "AA" || xy == "DD" -> "[충돌]"
+                xy.contains('A') -> "[추가]"
+                xy.contains('D') -> "[삭제]"
+                xy.contains('R') -> "[이름변경]"
+                xy.contains('C') -> "[복사]"
+                else -> "[수정]"
+            }
+            changes.add("$label $displayPath")
+        }
+        return changes
+    }
+
     fun hasUncommittedChanges(): Boolean {
-        return runOrThrow("status", "--porcelain").stdout.trim().isNotEmpty()
+        return getUncommittedChanges().isNotEmpty()
     }
 
     fun hasRemote(remote: String): Boolean {
@@ -155,8 +193,19 @@ class GitRunner(private val repoRoot: Path) {
         runOrThrow("pull", "--ff-only", remote, branch)
     }
 
-    fun stashPush(message: String) {
+    private fun getStashHeadOid(): String? {
+        val res = runRaw("rev-parse", "--verify", "-q", "refs/stash")
+        if (res.exitCode != 0) {
+            return null
+        }
+        return res.stdout.trim().takeIf { it.isNotEmpty() }
+    }
+
+    fun stashPush(message: String): Boolean {
+        val before = getStashHeadOid()
         runOrThrow("stash", "push", "-u", "-m", message)
+        val after = getStashHeadOid()
+        return after != null && after != before
     }
 
     fun stashPop() {

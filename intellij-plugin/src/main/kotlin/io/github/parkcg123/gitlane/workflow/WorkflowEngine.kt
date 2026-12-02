@@ -49,7 +49,7 @@ data class WorkflowResult(
 interface WorkflowUi {
     fun promptStartBaseBranch(developBranch: String, masterBranch: String): StartBaseChoice
     fun promptTaskName(datePrefix: String): String?
-    fun confirmDirtyStart(): Boolean
+    fun promptDirtyStartStashMessage(changedFiles: List<String>, defaultMessage: String): String?
     fun confirmPopStash(taskBranch: String): Boolean
     fun confirmExistingBranch(branchName: String): Boolean
     fun promptMergeTarget(taskBranch: String, developBranch: String, masterBranch: String): MergeTargetChoice
@@ -79,6 +79,25 @@ class WorkflowEngine(
     private val config: FlowConfig,
     private val todayProvider: () -> LocalDate = { LocalDate.now() },
 ) {
+    private fun formatDirtyFilesPreview(files: List<String>, maxItems: Int): String {
+        val preview = files.take(maxItems).joinToString("\n") { "- $it" }
+        return if (files.size > maxItems) {
+            "$preview\n- ... 외 ${files.size - maxItems}개"
+        } else {
+            preview
+        }
+    }
+
+    private fun buildDefaultStashMessage(currentBranch: String?, today: LocalDate): String {
+        val branch = currentBranch ?: "HEAD"
+        val date = BranchNamer.formatLocalDate(today)
+        return "gitlane: auto-stash ($branch, $date)"
+    }
+
+    private fun buildDirtyBlockedMessage(changedFiles: List<String>): String {
+        return "커밋되지 않은 변경사항이 있습니다. 먼저 커밋하거나 Stash한 뒤 다시 시도해 주세요.\n감지된 항목:\n${formatDirtyFilesPreview(changedFiles, 5)}"
+    }
+
     private fun checkInProgressState(): WorkflowResult? {
         if (git.isMergeInProgress()) {
             val msg = "진행 중인 머지가 있습니다. 먼저 충돌을 해결하거나 머지를 취소해 주세요."
@@ -211,16 +230,23 @@ class WorkflowEngine(
             config.taskBaseBranch()
         }
 
+        val originalBranch = git.getCurrentBranch()
         var stashed = false
-        if (git.hasUncommittedChanges()) {
-            if (!ui.confirmDirtyStart()) {
-                return WorkflowResult(WorkflowStatus.CANCELLED, "작업 시작을 취소했습니다.")
+        val changedFiles = git.getUncommittedChanges()
+        if (changedFiles.isNotEmpty()) {
+            val defaultMessage = buildDefaultStashMessage(originalBranch, todayProvider())
+            val rawStashMessage = ui.promptDirtyStartStashMessage(changedFiles, defaultMessage)
+                ?: return WorkflowResult(WorkflowStatus.CANCELLED, "작업 시작을 취소했습니다.")
+            val stashMessage = rawStashMessage.trim().ifEmpty { defaultMessage }
+            val created = git.stashPush(stashMessage)
+            if (!created) {
+                val msg = "변경사항을 임시 저장(Stash)하지 못했습니다(예: 서브모듈 변경 등). Git 상태를 직접 확인한 뒤 다시 시도해 주세요.\n${formatDirtyFilesPreview(changedFiles, 5)}"
+                ui.showWarning(msg)
+                return WorkflowResult(WorkflowStatus.BLOCKED, msg)
             }
-            git.stashPush("gitlane: auto-stash before startTask")
             stashed = true
         }
 
-        val originalBranch = git.getCurrentBranch()
         syncBranch(baseBranch)
 
         val today = todayProvider()
@@ -399,8 +425,9 @@ class WorkflowEngine(
             return WorkflowResult(WorkflowStatus.BLOCKED, msg)
         }
 
-        if (git.hasUncommittedChanges()) {
-            val msg = "커밋되지 않은 변경사항이 있습니다. 먼저 커밋하거나 Stash한 뒤 다시 시도해 주세요."
+        val dirtyFiles = git.getUncommittedChanges()
+        if (dirtyFiles.isNotEmpty()) {
+            val msg = buildDirtyBlockedMessage(dirtyFiles)
             ui.showWarning(msg)
             return WorkflowResult(WorkflowStatus.BLOCKED, msg)
         }
@@ -485,8 +512,9 @@ class WorkflowEngine(
             return WorkflowResult(WorkflowStatus.BLOCKED, msg)
         }
 
-        if (git.hasUncommittedChanges()) {
-            val msg = "커밋되지 않은 변경사항이 있습니다. 먼저 커밋하거나 Stash한 뒤 다시 시도해 주세요."
+        val dirtyFiles = git.getUncommittedChanges()
+        if (dirtyFiles.isNotEmpty()) {
+            val msg = buildDirtyBlockedMessage(dirtyFiles)
             ui.showWarning(msg)
             return WorkflowResult(WorkflowStatus.BLOCKED, msg)
         }
@@ -550,8 +578,9 @@ class WorkflowEngine(
             return WorkflowResult(WorkflowStatus.BLOCKED, msg)
         }
 
-        if (git.hasUncommittedChanges()) {
-            val msg = "커밋되지 않은 변경사항이 있습니다. 먼저 커밋하거나 Stash한 뒤 다시 시도해 주세요."
+        val dirtyFiles = git.getUncommittedChanges()
+        if (dirtyFiles.isNotEmpty()) {
+            val msg = buildDirtyBlockedMessage(dirtyFiles)
             ui.showWarning(msg)
             return WorkflowResult(WorkflowStatus.BLOCKED, msg)
         }

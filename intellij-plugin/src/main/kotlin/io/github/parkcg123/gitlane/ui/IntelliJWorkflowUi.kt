@@ -103,17 +103,49 @@ class IntelliJWorkflowUi(
         }
     }
 
-    override fun confirmDirtyStart(): Boolean {
+    override fun promptDirtyStartStashMessage(
+        changedFiles: List<String>,
+        defaultMessage: String,
+    ): String? {
+        val maxItems = 10
+        val fileLines = changedFiles.take(maxItems).joinToString("\n") { "- $it" }
+        val suffix = if (changedFiles.size > maxItems) {
+            "\n- ... 외 ${changedFiles.size - maxItems}개"
+        } else {
+            ""
+        }
+        val prompt = buildString {
+            appendLine("커밋되지 않은 변경사항이 감지되었습니다. 임시 저장(Stash) 이름을 입력하고 진행할까요?")
+            appendLine()
+            appendLine("감지된 항목 (${changedFiles.size}건):")
+            append(fileLines)
+            append(suffix)
+        }
+        val validator = object : InputValidatorEx {
+            override fun getErrorText(inputString: String): String? {
+                return if (inputString.trim().isEmpty()) {
+                    "임시 저장(Stash) 이름을 입력해 주세요."
+                } else {
+                    null
+                }
+            }
+
+            override fun checkInput(inputString: String): Boolean {
+                return inputString.trim().isNotEmpty()
+            }
+
+            override fun canClose(inputString: String): Boolean = checkInput(inputString)
+        }
+
         return runOnEdtAndGet {
-            val answer = Messages.showYesNoDialog(
+            Messages.showInputDialog(
                 project,
-                "커밋되지 않은 변경사항이 있습니다. 임시 저장(Stash) 후 새 작업을 시작할까요?",
-                dialogTitle("① 작업 시작"),
-                "임시 저장(Stash) 후 진행",
-                "취소",
+                prompt,
+                dialogTitle("① 작업 시작 — 임시 저장(Stash)"),
                 Messages.getWarningIcon(),
+                defaultMessage,
+                validator,
             )
-            answer == Messages.YES
         }
     }
 

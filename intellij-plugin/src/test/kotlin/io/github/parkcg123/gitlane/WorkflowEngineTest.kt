@@ -26,6 +26,7 @@ class WorkflowEngineTest {
         var startBaseChoice: StartBaseChoice = StartBaseChoice.DEVELOP,
         var taskName: String? = "login_fix",
         var dirtyStart: Boolean = false,
+        var stashMessage: String? = null,
         var popStash: Boolean = false,
         var existingBranch: Boolean = false,
         var mergeTargetChoice: MergeTargetChoice = MergeTargetChoice.DEVELOP,
@@ -43,6 +44,7 @@ class WorkflowEngineTest {
         val errorMessages = mutableListOf<String>()
         val openedConflictFiles = mutableListOf<List<String>>()
         var startBasePromptCount: Int = 0
+        var lastDirtyFiles: List<String> = emptyList()
 
         override fun promptStartBaseBranch(developBranch: String, masterBranch: String): StartBaseChoice {
             startBasePromptCount += 1
@@ -50,7 +52,13 @@ class WorkflowEngineTest {
         }
 
         override fun promptTaskName(datePrefix: String): String? = taskName
-        override fun confirmDirtyStart(): Boolean = dirtyStart
+        override fun promptDirtyStartStashMessage(changedFiles: List<String>, defaultMessage: String): String? {
+            lastDirtyFiles = changedFiles
+            if (!dirtyStart) {
+                return null
+            }
+            return stashMessage ?: defaultMessage
+        }
         override fun confirmPopStash(taskBranch: String): Boolean = popStash
         override fun confirmExistingBranch(branchName: String): Boolean = existingBranch
         override fun promptMergeTarget(
@@ -187,7 +195,7 @@ class WorkflowEngineTest {
         assertEquals("20261119_oauth_login", git.getCurrentBranch())
         assertTrue(Files.exists(fixture.work.resolve("peer.txt")))
         assertEquals("initial\n", Files.readString(fixture.work.resolve("app.txt")))
-        assertTrue(runGit(fixture.work, "stash", "list").contains("auto-stash before startTask"))
+        assertTrue(runGit(fixture.work, "stash", "list").contains("gitlane: auto-stash (develop, 20261119)"))
     }
 
     @Test
@@ -762,5 +770,51 @@ class WorkflowEngineTest {
         val directRes = directEngine.startTask()
         assertEquals(WorkflowStatus.SUCCESS, directRes.status)
         assertEquals(0, ui.startBasePromptCount)
+    }
+
+    @Test
+    fun `startTask uses custom stash message, reports dirty file labels, and supports cancel`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        Files.writeString(fixture.work.resolve("app.txt"), "modified line\n")
+        Files.writeString(fixture.work.resolve("untracked.txt"), "new untracked file\n")
+
+        val git = GitRunner(fixture.work)
+
+        // 1) Cancelled dirty start should not create a stash
+        val cancelUi = ScriptedUi(taskName = "cancelled_task", dirtyStart = false)
+        val cancelEngine = WorkflowEngine(git, cancelUi, FlowConfig()) { fixedDate }
+        val cancelRes = cancelEngine.startTask()
+        assertEquals(WorkflowStatus.CANCELLED, cancelRes.status)
+        assertTrue(cancelUi.lastDirtyFiles.contains("[수정] app.txt"))
+        assertTrue(cancelUi.lastDirtyFiles.contains("[미추적] untracked.txt"))
+        assertEquals("", runGit(fixture.work, "stash", "list"))
+
+        // 2) Custom stash message should appear in git stash list
+        val customUi = ScriptedUi(
+            taskName = "custom_stash_task",
+            dirtyStart = true,
+            stashMessage = "wip: login refactor before branch switch",
+        )
+        val engine = WorkflowEngine(git, customUi, FlowConfig()) { fixedDate }
+        val res = engine.startTask()
+        assertEquals(WorkflowStatus.SUCCESS, res.status)
+        assertEquals("20261119_custom_stash_task", git.getCurrentBranch())
+        assertTrue(runGit(fixture.work, "stash", "list").contains("wip: login refactor before branch switch"))
+        assertFalse(Files.exists(fixture.work.resolve("untracked.txt")))
+    }
+
+    @Test
+    fun `mergeToDevelop dirty block message includes detected file names`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(taskName = "dirty_merge_msg")
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        assertEquals(WorkflowStatus.SUCCESS, engine.startTask().status)
+        Files.writeString(fixture.work.resolve("hidden_temp.txt"), "temp\n")
+
+        val blocked = engine.mergeToDevelop()
+        assertEquals(WorkflowStatus.BLOCKED, blocked.status)
+        assertTrue(blocked.message.contains("[미추적] hidden_temp.txt"))
     }
 }

@@ -225,13 +225,36 @@ class VscodeWorkflowUI implements WorkflowUI {
     });
   }
 
-  async confirmDirtyStart(): Promise<'stash' | 'cancel'> {
+  async promptDirtyStartStashMessage(
+    changedFiles: string[],
+    defaultMessage: string
+  ): Promise<string | undefined> {
+    const maxItems = 10;
+    const fileLines = changedFiles.slice(0, maxItems).map((file) => `- ${file}`).join('\n');
+    const suffix =
+      changedFiles.length > maxItems ? `\n- ... 외 ${changedFiles.length - maxItems}개` : '';
+    const detailMessage =
+      `커밋되지 않은 변경사항이 감지되었습니다. 임시 저장(Stash) 후 새 작업을 시작할까요?\n\n` +
+      `감지된 항목 (${changedFiles.length}건):\n${fileLines}${suffix}`;
+
     const picked = await vscode.window.showWarningMessage(
-      this.prefixMessage('커밋되지 않은 변경사항이 있습니다. 임시 저장(Stash) 후 새 작업을 시작할까요?'),
+      this.prefixMessage(detailMessage),
       { modal: true },
       '임시 저장(Stash) 후 진행'
     );
-    return picked === '임시 저장(Stash) 후 진행' ? 'stash' : 'cancel';
+    if (picked !== '임시 저장(Stash) 후 진행') {
+      return undefined;
+    }
+
+    const input = await vscode.window.showInputBox({
+      title: this.prefixMessage('① 작업 시작 — 임시 저장(Stash) 이름'),
+      prompt: '임시 저장(Stash) 이름을 입력해 주세요.',
+      value: defaultMessage,
+      ignoreFocusOut: true,
+      validateInput: (value) =>
+        value.trim().length === 0 ? '임시 저장(Stash) 이름을 입력해 주세요.' : undefined,
+    });
+    return input;
   }
 
   async confirmPopStash(taskBranch: string): Promise<boolean> {
