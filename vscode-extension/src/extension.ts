@@ -20,6 +20,7 @@ import {
 } from './repoDiscovery';
 import { FlowStatusBar, RepoStatusTarget } from './statusBar';
 import {
+  BranchCleanupCandidate,
   detectRecommendedConfig,
   MergeTargetChoice,
   PendingConflictContext,
@@ -29,6 +30,9 @@ import {
 } from './workflow';
 
 const PENDING_CONFLICT_KEY_PREFIX = 'gitlane.pendingConflict:';
+
+/** Repository roots with a GitLane workflow currently running, to prevent overlapping git operations. */
+const runningRepoRoots = new Set<string>();
 
 interface BuiltinGitApi {
   repositories?: Array<{ rootUri?: vscode.Uri }>;
@@ -442,18 +446,21 @@ class VscodeWorkflowUI implements WorkflowUI {
     return picked === confirmLabel;
   }
 
-  async promptSelectBranchesToDelete(branches: string[]): Promise<string[] | undefined> {
-    const items = branches.map((branch) => ({
-      label: `$(git-branch) ${branch}`,
-      description: '이미 병합 완료됨',
-      branch,
-      picked: true,
+  async promptSelectBranchesToDelete(
+    candidates: BranchCleanupCandidate[]
+  ): Promise<string[] | undefined> {
+    const items = candidates.map((candidate) => ({
+      label: `$(git-branch) ${candidate.branch}`,
+      description: candidate.note ?? '이미 병합 완료됨',
+      branch: candidate.branch,
+      picked: candidate.preselected,
     }));
 
     const picked = await vscode.window.showQuickPick(items, {
       canPickMany: true,
       title: this.titleWithRepo('완료된 작업 브랜치 일괄 정리'),
-      placeHolder: '삭제할 브랜치를 선택하세요 (이미 병합 완료된 브랜치만 표시)',
+      placeHolder:
+        '삭제할 브랜치를 선택하세요 (자체 커밋이 없는 브랜치는 새 작업일 수 있어 기본 해제됩니다)',
       ignoreFocusOut: true,
     });
 
@@ -643,6 +650,48 @@ async function withWorkflowContext(
   setLastSelectedRoot(targetRepo.root);
   const multiRepo = isMultiRepo ?? repos.length >= 2;
   const repoLabel = multiRepo ? targetRepo.label : undefined;
+
+  if (runningRepoRoots.has(targetRepo.root)) {
+    const busyMessage =
+      '이미 GitLane 작업이 진행 중입니다. 현재 작업이 끝난 뒤 다시 실행해 주세요.';
+    await vscode.window.showWarningMessage(
+      repoLabel ? `[${repoLabel}] ${busyMessage}` : busyMessage
+    );
+    return;
+  }
+  runningRepoRoots.add(targetRepo.root);
+  try {
+    await runWorkflowInRepo(
+      context,
+      statusBar,
+      conflictPanel,
+      getLastSelectedRoot,
+      onGitActivated,
+      runner,
+      targetRepo,
+      repoLabel
+    );
+  } finally {
+    runningRepoRoots.delete(targetRepo.root);
+  }
+}
+
+async function runWorkflowInRepo(
+  context: vscode.ExtensionContext,
+  statusBar: FlowStatusBar,
+  conflictPanel: ConflictManagerPanel,
+  getLastSelectedRoot: () => string | undefined,
+  onGitActivated: (() => void) | undefined,
+  runner: (
+    service: WorkflowService,
+    git: GitClient,
+    ui: VscodeWorkflowUI,
+    config: FlowConfig,
+    openConflictPanel: () => Promise<void>
+  ) => Promise<void>,
+  targetRepo: DiscoveredRepo,
+  repoLabel: string | undefined
+): Promise<void> {
 
   const { config, warning } = loadRepoConfig(targetRepo.root, readIdeConfigOverrides());
   if (warning) {

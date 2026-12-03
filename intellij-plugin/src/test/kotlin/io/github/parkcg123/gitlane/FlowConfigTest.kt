@@ -108,4 +108,33 @@ class FlowConfigTest {
         assertFalse(loaded.config.useDevelopBranch)
         assertEquals("main", loaded.config.masterBranch)
     }
+
+    @Test
+    fun `loads config files saved with a UTF-8 BOM`(@TempDir tempDir: Path) {
+        Files.writeString(
+            tempDir.resolve(FlowConfig.CONFIG_FILENAME),
+            "﻿{\"developBranch\": \"stage\", \"separator\": \"-\"}",
+        )
+        val loaded = FlowConfig.loadWithWarning(tempDir)
+        assertNull(loaded.warning)
+        assertEquals("stage", loaded.config.developBranch)
+        assertEquals("-", loaded.config.separator)
+    }
+
+    @Test
+    fun `rejects separators that are unsafe inside a git ref and falls back with a warning`(@TempDir tempDir: Path) {
+        listOf("_", "-", "__", ".").forEach { assertTrue(FlowConfig.isValidSeparator(it), "'$it' should be valid") }
+        listOf("/", " ", "a b", "___", "~", "^", ":", "?", "*", "[", "\\", "..", "\t").forEach {
+            assertFalse(FlowConfig.isValidSeparator(it), "'$it' should be rejected")
+        }
+
+        Files.writeString(
+            tempDir.resolve(FlowConfig.CONFIG_FILENAME),
+            "{\"separator\": \"/\", \"developBranch\": \"stage\"}",
+        )
+        val loaded = FlowConfig.loadWithWarning(tempDir)
+        assertEquals("_", loaded.config.separator)
+        assertEquals("stage", loaded.config.developBranch)
+        assertTrue(loaded.warning.orEmpty().contains("separator 값('/')"))
+    }
 }

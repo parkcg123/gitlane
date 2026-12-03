@@ -7,6 +7,7 @@ import { afterEach, describe, it } from 'node:test';
 import { DEFAULT_FLOW_CONFIG, FlowConfig } from '../src/config';
 import { GitClient } from '../src/git';
 import {
+  BranchCleanupCandidate,
   detectRecommendedConfig,
   MergeTargetChoice,
   PendingConflictContext,
@@ -87,6 +88,7 @@ class MockWorkflowUI implements WorkflowUI {
   onConfirmMergeToDevelop: () => 'delete' | 'keep' | 'cancel' = () => 'delete';
   onConfirmDeleteAlreadyMergedBranch: () => boolean = () => false;
   onConfirmDeleteTaskBranch: () => boolean = () => true;
+  lastCleanupCandidates: BranchCleanupCandidate[] = [];
   onPromptSelectBranchesToDelete: (branches: string[]) => string[] | undefined = (branches) =>
     branches;
   onConfirmReleaseToMaster: () => 'release' | 'cancel' = () => 'release';
@@ -133,8 +135,11 @@ class MockWorkflowUI implements WorkflowUI {
     return this.onConfirmDeleteTaskBranch();
   }
 
-  async promptSelectBranchesToDelete(branches: string[]): Promise<string[] | undefined> {
-    return this.onPromptSelectBranchesToDelete(branches);
+  async promptSelectBranchesToDelete(
+    candidates: BranchCleanupCandidate[]
+  ): Promise<string[] | undefined> {
+    this.lastCleanupCandidates = candidates;
+    return this.onPromptSelectBranchesToDelete(candidates.map((candidate) => candidate.branch));
   }
 
   async confirmReleaseToMaster(): Promise<'release' | 'cancel'> {
@@ -823,5 +828,273 @@ describe('WorkflowService end-to-end git integration', () => {
     const blocked = await service.mergeToDevelop();
     assert.equal(blocked.status, 'blocked');
     assert.ok(blocked.message.includes('[미추적] hidden_temp.txt'));
+  });
+});
+
+function commitFile(cwd: string, file: string, content: string, message: string): void {
+  fs.writeFileSync(path.join(cwd, file), content, 'utf8');
+  runGit(cwd, ['add', file]);
+  runGit(cwd, ['commit', '-m', message]);
+}
+
+function remoteBranchExists(bareDir: string, branch: string): boolean {
+  try {
+    runGit(bareDir, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Makes local `branch` diverge from origin so `pull --ff-only` fails during sync. */
+function divergeBranch(fixture: TestRepoPair, branch: string): void {
+  const current = runGit(fixture.workDir, ['symbolic-ref', '--short', 'HEAD']);
+  runGit(fixture.workDir, ['checkout', branch]);
+  commitFile(fixture.workDir, `local_${branch}.txt`, 'local only\n', `local: ${branch} only`);
+  runGit(fixture.workDir, ['checkout', current]);
+
+  runGit(fixture.peerDir, ['fetch', 'origin']);
+  runGit(fixture.peerDir, ['checkout', '-B', branch, `origin/${branch}`]);
+  commitFile(fixture.peerDir, `peer_${branch}.txt`, 'peer only\n', `peer: ${branch} only`);
+  runGit(fixture.peerDir, ['push', 'origin', branch]);
+}
+
+describe('remote branch deletion safety', () => {
+  const tempRoots: string[] = [];
+
+  afterEach(() => {
+    while (tempRoots.length > 0) {
+      fs.rmSync(tempRoots.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  function setup() {
+    const fixture = createRepoFixture();
+    tempRoots.push(fixture.rootDir);
+    const git = new GitClient(fixture.workDir);
+    const ui = new MockWorkflowUI();
+    const service = new WorkflowService(git, ui, DEFAULT_FLOW_CONFIG, FIXED_NOW);
+    return { fixture, git, ui, service };
+  }
+
+  it('deletes the remote task branch when its tip is already merged into origin/develop', async () => {
+    const { fixture, git, ui, service } = setup();
+    ui.onPromptTaskName = () => 'remote_clean';
+    await service.startTask();
+    commitFile(fixture.workDir, 'clean.txt', 'clean\n', 'feat: clean');
+    runGit(fixture.workDir, ['push', '-u', 'origin', '20261119_remote_clean']);
+
+    ui.onConfirmMergeToDevelop = () => 'delete';
+    const res = await service.mergeToDevelop();
+
+    assert.equal(res.status, 'success');
+    assert.equal(await git.branchExistsLocal('20261119_remote_clean'), false);
+    assert.equal(remoteBranchExists(fixture.bareDir, '20261119_remote_clean'), false);
+    assert.deepEqual(ui.warnings, []);
+  });
+
+  it('keeps the remote task branch when it has commits pushed from elsewhere', async () => {
+    const { fixture, git, ui, service } = setup();
+    ui.onPromptTaskName = () => 'remote_guard';
+    await service.startTask();
+    commitFile(fixture.workDir, 'mine.txt', 'mine\n', 'feat: mine');
+    runGit(fixture.workDir, ['push', '-u', 'origin', '20261119_remote_guard']);
+
+    // Another machine pushes an extra commit to the same task branch.
+    runGit(fixture.peerDir, ['fetch', 'origin']);
+    runGit(fixture.peerDir, ['checkout', '-b', '20261119_remote_guard', 'origin/20261119_remote_guard']);
+    commitFile(fixture.peerDir, 'theirs.txt', 'theirs\n', 'feat: pushed from elsewhere');
+    runGit(fixture.peerDir, ['push', 'origin', '20261119_remote_guard']);
+
+    ui.onConfirmMergeToDevelop = () => 'delete';
+    const res = await service.mergeToDevelop();
+
+    assert.equal(res.status, 'success');
+    assert.equal(await git.branchExistsLocal('20261119_remote_guard'), false);
+    assert.equal(remoteBranchExists(fixture.bareDir, '20261119_remote_guard'), true);
+    assert.ok(ui.warnings.some((w) => w.includes('병합되지 않은 커밋 1개')));
+  });
+
+  it('deleteTaskBranch keeps the remote branch when the merge exists only in an unpushed local develop', async () => {
+    const { fixture, git, ui, service } = setup();
+    ui.onPromptTaskName = () => 'local_only_merge';
+    await service.startTask();
+    commitFile(fixture.workDir, 'local.txt', 'local\n', 'feat: local only merge');
+    runGit(fixture.workDir, ['push', '-u', 'origin', '20261119_local_only_merge']);
+
+    // Merge into local develop without pushing it.
+    runGit(fixture.workDir, ['checkout', 'develop']);
+    runGit(fixture.workDir, ['merge', '--no-ff', '--no-edit', '20261119_local_only_merge']);
+    runGit(fixture.workDir, ['checkout', '20261119_local_only_merge']);
+
+    const res = await service.deleteTaskBranch();
+
+    assert.equal(res.status, 'success');
+    assert.equal(await git.branchExistsLocal('20261119_local_only_merge'), false);
+    assert.equal(remoteBranchExists(fixture.bareDir, '20261119_local_only_merge'), true);
+    assert.ok(ui.warnings.some((w) => w.includes('병합되지 않은 커밋')));
+  });
+
+  it('cleanupMergedBranches leaves branches without own commits unchecked', async () => {
+    const { fixture, git, ui, service } = setup();
+    ui.onPromptTaskName = () => 'merged_done';
+    await service.startTask();
+    commitFile(fixture.workDir, 'a.txt', 'a\n', 'feat: a');
+    ui.onPromptMergeTarget = () => 'develop';
+    ui.onConfirmMergeToDevelop = () => 'keep';
+    await service.mergeToDevelop();
+
+    await git.checkout('develop');
+    runGit(fixture.workDir, ['branch', '20261119_fresh_start']);
+
+    ui.onPromptSelectBranchesToDelete = () => undefined;
+    const res = await service.cleanupMergedBranches();
+
+    assert.equal(res.status, 'cancelled');
+    const byName = new Map(ui.lastCleanupCandidates.map((c) => [c.branch, c]));
+    assert.equal(byName.get('20261119_merged_done')?.preselected, true);
+    assert.equal(byName.get('20261119_fresh_start')?.preselected, false);
+    assert.ok(byName.get('20261119_fresh_start')?.note);
+  });
+
+  it('cleanupMergedBranches does not delete remote branches when the remote cannot be synchronized', async () => {
+    const { fixture, git, ui, service } = setup();
+    ui.onPromptTaskName = () => 'offline_cleanup';
+    await service.startTask();
+    commitFile(fixture.workDir, 'b.txt', 'b\n', 'feat: b');
+    runGit(fixture.workDir, ['push', '-u', 'origin', '20261119_offline_cleanup']);
+    ui.onPromptMergeTarget = () => 'develop';
+    ui.onConfirmMergeToDevelop = () => 'keep';
+    await service.mergeToDevelop();
+    await git.checkout('develop');
+
+    runGit(fixture.workDir, ['remote', 'set-url', 'origin', path.join(fixture.rootDir, 'missing.git')]);
+    const res = await service.cleanupMergedBranches();
+
+    assert.equal(res.status, 'success');
+    assert.equal(await git.branchExistsLocal('20261119_offline_cleanup'), false);
+    assert.equal(remoteBranchExists(fixture.bareDir, '20261119_offline_cleanup'), true);
+    assert.ok(ui.warnings.some((w) => w.includes('동기화하지 못해')));
+  });
+});
+
+describe('startTask stash recovery and error restore', () => {
+  const tempRoots: string[] = [];
+
+  afterEach(() => {
+    while (tempRoots.length > 0) {
+      fs.rmSync(tempRoots.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  function setupOnSideBranch() {
+    const fixture = createRepoFixture();
+    tempRoots.push(fixture.rootDir);
+    runGit(fixture.workDir, ['checkout', '-b', 'side']);
+    fs.writeFileSync(path.join(fixture.workDir, 'app.txt'), 'dirty edit\n', 'utf8');
+    fs.writeFileSync(path.join(fixture.workDir, 'note.txt'), 'untracked\n', 'utf8');
+    const git = new GitClient(fixture.workDir);
+    const ui = new MockWorkflowUI();
+    const service = new WorkflowService(git, ui, DEFAULT_FLOW_CONFIG, FIXED_NOW);
+    return { fixture, git, ui, service };
+  }
+
+  async function assertRestoredOnSide(fixture: TestRepoPair, git: GitClient): Promise<void> {
+    assert.equal(await git.getCurrentBranch(), 'side');
+    assert.equal(runGit(fixture.workDir, ['stash', 'list']), '');
+    assert.equal(fs.readFileSync(path.join(fixture.workDir, 'app.txt'), 'utf8'), 'dirty edit\n');
+    assert.equal(fs.readFileSync(path.join(fixture.workDir, 'note.txt'), 'utf8'), 'untracked\n');
+  }
+
+  it('restores the auto-stash on the original branch when the task name prompt is cancelled', async () => {
+    const { fixture, git, ui, service } = setupOnSideBranch();
+    ui.onPromptTaskName = () => undefined;
+
+    const res = await service.startTask();
+
+    assert.equal(res.status, 'cancelled');
+    await assertRestoredOnSide(fixture, git);
+    assert.ok(ui.infos.some((m) => m.includes('다시 복원했습니다')));
+  });
+
+  it('restores the auto-stash when moving to an existing branch is cancelled', async () => {
+    const { fixture, git, ui, service } = setupOnSideBranch();
+    runGit(fixture.workDir, ['branch', '20261119_dup_task', 'develop']);
+    ui.onPromptTaskName = () => 'dup_task';
+    ui.onConfirmExistingBranch = () => 'cancel';
+
+    const res = await service.startTask();
+
+    assert.equal(res.status, 'cancelled');
+    await assertRestoredOnSide(fixture, git);
+  });
+
+  it('restores the auto-stash and keeps the original error when syncing the base branch fails', async () => {
+    const { fixture, git, service } = setupOnSideBranch();
+    divergeBranch(fixture, 'develop');
+
+    await assert.rejects(() => service.startTask(), /분기되어/);
+    await assertRestoredOnSide(fixture, git);
+  });
+
+  it('tells the user where the changes are when restoring onto the task branch is declined', async () => {
+    const { fixture, git, ui, service } = setupOnSideBranch();
+    ui.onPromptDirtyStartStashMessage = () => 'wip: keep for later';
+    ui.onConfirmPopStash = () => false;
+
+    const res = await service.startTask();
+
+    assert.equal(res.status, 'success');
+    assert.equal(await git.getCurrentBranch(), '20261119_login_fix');
+    assert.ok(runGit(fixture.workDir, ['stash', 'list']).includes('wip: keep for later'));
+    assert.ok(ui.infos.some((m) => m.includes("Stash 'wip: keep for later'")));
+  });
+
+  it('mergeToDevelop returns to the task branch when syncing a later target fails', async () => {
+    const fixture = createRepoFixture();
+    tempRoots.push(fixture.rootDir);
+    const git = new GitClient(fixture.workDir);
+    const ui = new MockWorkflowUI();
+    const service = new WorkflowService(git, ui, DEFAULT_FLOW_CONFIG, FIXED_NOW);
+
+    ui.onPromptTaskName = () => 'restore_on_error';
+    await service.startTask();
+    commitFile(fixture.workDir, 'task.txt', 'task\n', 'feat: task');
+    divergeBranch(fixture, 'master');
+
+    ui.onPromptMergeTarget = () => 'both';
+    await assert.rejects(() => service.mergeToDevelop(), /분기되어/);
+    assert.equal(await git.getCurrentBranch(), '20261119_restore_on_error');
+  });
+
+  it('releaseToMaster returns to the original branch when syncing master fails', async () => {
+    const fixture = createRepoFixture();
+    tempRoots.push(fixture.rootDir);
+    const git = new GitClient(fixture.workDir);
+    const ui = new MockWorkflowUI();
+    const service = new WorkflowService(git, ui, DEFAULT_FLOW_CONFIG, FIXED_NOW);
+
+    runGit(fixture.workDir, ['checkout', '-b', 'side']);
+    divergeBranch(fixture, 'master');
+
+    await assert.rejects(() => service.releaseToMaster(), /분기되어/);
+    assert.equal(await git.getCurrentBranch(), 'side');
+  });
+});
+
+describe('GitClient network timeout', () => {
+  it('aborts an unresponsive remote with a clear timeout message', async () => {
+    const repoDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gitlane-timeout-')));
+    try {
+      runGit(repoDir, ['init']);
+      runGit(repoDir, ['remote', 'add', 'slow', 'ssh://git@example.invalid/repo.git']);
+      // The fake ssh command just hangs, simulating a stalled network or credential prompt.
+      runGit(repoDir, ['config', 'core.sshCommand', 'sh -c "sleep 2"']);
+
+      const git = new GitClient(repoDir, { networkTimeoutMs: 300 });
+      await assert.rejects(() => git.fetch('slow'), /초 안에 끝나지 않아/);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });

@@ -46,6 +46,26 @@ data class WorkflowResult(
     val conflictedFiles: List<String> = emptyList(),
 )
 
+data class BranchCleanupCandidate(
+    val branch: String,
+    /** Whether the branch should be checked by default in the selection UI. */
+    val preselected: Boolean,
+    /** Optional hint shown next to the branch (e.g. why it is not preselected). */
+    val note: String? = null,
+)
+
+const val NO_OWN_COMMITS_NOTE = "자체 커밋 없음 (새 브랜치이거나 fast-forward 병합)"
+
+internal sealed interface RemoteCleanupOutcome {
+    data object None : RemoteCleanupOutcome
+    data object Deleted : RemoteCleanupOutcome
+    data class KeptUnmerged(val aheadCount: Int) : RemoteCleanupOutcome
+    data object KeptUnverified : RemoteCleanupOutcome
+    data class Failed(val detail: String) : RemoteCleanupOutcome
+}
+
+internal data class StashRef(val oid: String, val name: String)
+
 interface WorkflowUi {
     fun promptStartBaseBranch(developBranch: String, masterBranch: String): StartBaseChoice
     fun promptTaskName(datePrefix: String): String?
@@ -61,7 +81,7 @@ interface WorkflowUi {
     ): MergeToDevelopChoice
     fun confirmDeleteAlreadyMergedBranch(taskBranch: String, targetSummary: String): Boolean
     fun confirmDeleteTaskBranch(taskBranch: String, unmergedCommitCount: Int, returnBranch: String): Boolean
-    fun promptSelectBranchesToDelete(branches: List<String>): List<String>?
+    fun promptSelectBranchesToDelete(candidates: List<BranchCleanupCandidate>): List<String>?
     fun confirmReleaseToMaster(developBranch: String, masterBranch: String, aheadCommits: List<String>): Boolean
     fun confirmAbortMerge(targetBranch: String): Boolean
     fun promptConflictAction(context: PendingConflictContext, conflictedFiles: List<String>): ConflictPromptChoice
@@ -163,20 +183,165 @@ class WorkflowEngine(
         return false
     }
 
-    private fun cleanupTaskBranch(taskBranch: String, force: Boolean = false) {
+    /**
+     * Fetches the remote when present. Returns false when a remote exists but could not be synchronized.
+     */
+    private fun tryFetchRemote(): Boolean {
+        if (!git.hasRemote(config.remote)) {
+            return true
+        }
+        return try {
+            git.fetch(config.remote)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Deletes the local task branch, then deletes the remote branch only when its tip is already contained
+     * in one of the merged base branches on the remote (so commits pushed from elsewhere are never lost).
+     *
+     * @param force `-D` instead of `-d`; the user explicitly confirmed deleting unmerged work (local and remote).
+     * @param mergedInto base branches the task branch was merged into.
+     * @param remoteVerified false when the remote could not be synchronized, so its state cannot be trusted.
+     */
+    private fun cleanupTaskBranch(
+        taskBranch: String,
+        force: Boolean,
+        mergedInto: List<String>,
+        remoteVerified: Boolean = true,
+    ): RemoteCleanupOutcome {
         git.deleteLocalBranch(taskBranch, force)
-        if (git.hasRemote(config.remote) && git.branchExistsRemote(config.remote, taskBranch)) {
-            try {
-                git.deleteRemoteBranch(config.remote, taskBranch)
-            } catch (_: Exception) {
-                // Remote branch deletion is best-effort after local cleanup.
+
+        val remote = config.remote
+        if (!git.hasRemote(remote) || !git.branchExistsRemote(remote, taskBranch)) {
+            return RemoteCleanupOutcome.None
+        }
+
+        if (!force) {
+            if (!remoteVerified) {
+                return RemoteCleanupOutcome.KeptUnverified
+            }
+            val remoteRef = "$remote/$taskBranch"
+            var minAhead: Int? = null
+            for (base in mergedInto) {
+                if (!git.branchExistsRemote(remote, base)) {
+                    continue
+                }
+                val ahead = git.getAheadCommits("$remote/$base", remoteRef).size
+                minAhead = minOf(minAhead ?: ahead, ahead)
+                if (ahead == 0) {
+                    break
+                }
+            }
+            when {
+                minAhead == null -> return RemoteCleanupOutcome.KeptUnverified
+                minAhead > 0 -> return RemoteCleanupOutcome.KeptUnmerged(minAhead)
             }
         }
+
+        return try {
+            git.deleteRemoteBranch(remote, taskBranch)
+            RemoteCleanupOutcome.Deleted
+        } catch (e: Exception) {
+            RemoteCleanupOutcome.Failed(e.message ?: e::class.java.simpleName)
+        }
+    }
+
+    private fun describeRemoteCleanup(taskBranch: String, outcome: RemoteCleanupOutcome): String? {
+        val remoteRef = "${config.remote}/$taskBranch"
+        return when (outcome) {
+            is RemoteCleanupOutcome.KeptUnmerged ->
+                "원격 '$remoteRef'에 병합되지 않은 커밋 ${outcome.aheadCount}개가 있어 원격 브랜치는 삭제하지 않았습니다. 다른 곳에서 푸시한 작업인지 확인해 주세요."
+            RemoteCleanupOutcome.KeptUnverified ->
+                "원격 '$remoteRef'의 병합 여부를 확인할 수 없어(원격 동기화 실패 또는 원격 기준 브랜치 없음) 원격 브랜치는 삭제하지 않았습니다."
+            is RemoteCleanupOutcome.Failed ->
+                "원격 '$remoteRef' 삭제에 실패했습니다: ${outcome.detail}"
+            else -> null
+        }
+    }
+
+    private fun reportRemoteCleanup(taskBranch: String, outcome: RemoteCleanupOutcome) {
+        describeRemoteCleanup(taskBranch, outcome)?.let { ui.showWarning(it) }
     }
 
     private fun restoreBranchIfExists(branch: String?) {
         if (!branch.isNullOrEmpty() && git.branchExistsLocal(branch)) {
             git.checkout(branch)
+        }
+    }
+
+    /**
+     * Best-effort return to the branch the user started from after an unexpected error.
+     * Never throws, and never touches an in-progress merge or a dirty working tree.
+     */
+    private fun restoreBranchAfterError(branch: String?) {
+        if (branch.isNullOrEmpty()) {
+            return
+        }
+        try {
+            if (git.isMergeInProgress()) return
+            if (git.getCurrentBranch() == branch) return
+            if (!git.branchExistsLocal(branch)) return
+            if (git.getUncommittedChanges().isNotEmpty()) return
+            git.checkout(branch)
+        } catch (_: Exception) {
+            // Keep the original error visible; restoring is only a convenience.
+        }
+    }
+
+    /**
+     * Pops the stash created by startTask, but only if it is still on top of the stash stack.
+     * Returns true when the changes were restored.
+     */
+    private fun popOwnStash(stash: StashRef): Boolean {
+        if (git.getStashHeadOid() != stash.oid) {
+            ui.showWarning("임시 저장(Stash) 목록이 변경되어 자동 복원하지 않았습니다. Stash '${stash.name}'을(를) 수동으로 복원해 주세요.")
+            return false
+        }
+        return try {
+            git.stashPop()
+            true
+        } catch (e: Exception) {
+            val detail = e.message ?: e::class.java.simpleName
+            ui.showWarning("임시 저장(Stash) 복원 중 충돌 또는 오류가 발생했습니다. Stash '${stash.name}'은(는) 목록에 남아 있으니 수동으로 확인해 주세요: $detail")
+            false
+        }
+    }
+
+    /**
+     * Undoes a cancelled or failed startTask: returns to the original branch and restores the auto-stash there.
+     * Never throws.
+     */
+    private fun restoreAfterAbortedStart(originalBranch: String?, stash: StashRef?) {
+        val onOriginal = try {
+            if (originalBranch != null) {
+                if (git.getCurrentBranch() != originalBranch && git.branchExistsLocal(originalBranch)) {
+                    git.checkout(originalBranch)
+                }
+                git.getCurrentBranch() == originalBranch
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+
+        if (stash == null) {
+            return
+        }
+
+        try {
+            if (!onOriginal) {
+                ui.showWarning("원래 브랜치로 돌아가지 못해 변경사항을 자동 복원하지 않았습니다. 변경사항은 Stash '${stash.name}'에 보관되어 있습니다.")
+                return
+            }
+            if (popOwnStash(stash)) {
+                ui.showInfo("임시 저장(Stash)했던 변경사항을 '$originalBranch' 브랜치에 다시 복원했습니다.")
+            }
+        } catch (_: Exception) {
+            // UI notification failures must not mask the original outcome.
         }
     }
 
@@ -231,78 +396,74 @@ class WorkflowEngine(
         }
 
         val originalBranch = git.getCurrentBranch()
-        var stashed = false
+        var stash: StashRef? = null
         val changedFiles = git.getUncommittedChanges()
         if (changedFiles.isNotEmpty()) {
             val defaultMessage = buildDefaultStashMessage(originalBranch, todayProvider())
             val rawStashMessage = ui.promptDirtyStartStashMessage(changedFiles, defaultMessage)
                 ?: return WorkflowResult(WorkflowStatus.CANCELLED, "작업 시작을 취소했습니다.")
             val stashMessage = rawStashMessage.trim().ifEmpty { defaultMessage }
-            val created = git.stashPush(stashMessage)
-            if (!created) {
+            val stashOid = git.stashPush(stashMessage)
+            if (stashOid == null) {
                 val msg = "변경사항을 임시 저장(Stash)하지 못했습니다(예: 서브모듈 변경 등). Git 상태를 직접 확인한 뒤 다시 시도해 주세요.\n${formatDirtyFilesPreview(changedFiles, 5)}"
                 ui.showWarning(msg)
                 return WorkflowResult(WorkflowStatus.BLOCKED, msg)
             }
-            stashed = true
+            stash = StashRef(stashOid, stashMessage)
         }
 
-        syncBranch(baseBranch)
+        try {
+            syncBranch(baseBranch)
 
-        val today = todayProvider()
-        val sep = config.separator.ifEmpty { "_" }
-        val datePrefix = "${BranchNamer.formatLocalDate(today)}$sep"
-        val rawName = ui.promptTaskName(datePrefix)
+            val today = todayProvider()
+            val sep = config.separator.ifEmpty { "_" }
+            val datePrefix = "${BranchNamer.formatLocalDate(today)}$sep"
+            val rawName = ui.promptTaskName(datePrefix)
 
-        if (rawName == null) {
-            if (originalBranch != null && originalBranch != baseBranch) {
-                restoreBranchIfExists(originalBranch)
-            }
-            return WorkflowResult(WorkflowStatus.CANCELLED, "작업 시작을 취소했습니다.")
-        }
-
-        val validationError = BranchNamer.validateTaskName(rawName, config.separator)
-        if (validationError != null) {
-            if (originalBranch != null && originalBranch != baseBranch) {
-                restoreBranchIfExists(originalBranch)
-            }
-            ui.showError(validationError)
-            return WorkflowResult(WorkflowStatus.BLOCKED, validationError)
-        }
-
-        val taskBranch = BranchNamer.buildTaskBranchName(rawName, config, today)
-
-        fun tryPopStash() {
-            if (!stashed || !ui.confirmPopStash(taskBranch)) {
-                return
-            }
-            try {
-                git.stashPop()
-            } catch (e: Exception) {
-                val detail = e.message ?: e::class.java.simpleName
-                ui.showWarning("임시 저장(Stash) 복원 중 충돌 또는 오류가 발생했습니다. Stash 목록에서 수동으로 확인해 주세요: $detail")
-            }
-        }
-
-        if (git.branchExistsLocal(taskBranch)) {
-            if (!ui.confirmExistingBranch(taskBranch)) {
-                if (originalBranch != null && originalBranch != baseBranch) {
-                    restoreBranchIfExists(originalBranch)
-                }
+            if (rawName == null) {
+                restoreAfterAbortedStart(originalBranch, stash)
                 return WorkflowResult(WorkflowStatus.CANCELLED, "작업 시작을 취소했습니다.")
             }
-            git.checkout(taskBranch)
+
+            val validationError = BranchNamer.validateTaskName(rawName, config.separator)
+            if (validationError != null) {
+                restoreAfterAbortedStart(originalBranch, stash)
+                ui.showError(validationError)
+                return WorkflowResult(WorkflowStatus.BLOCKED, validationError)
+            }
+
+            val taskBranch = BranchNamer.buildTaskBranchName(rawName, config, today)
+
+            fun tryPopStash() {
+                val ownStash = stash ?: return
+                if (!ui.confirmPopStash(taskBranch)) {
+                    ui.showInfo("변경사항은 Stash '${ownStash.name}'에 보관되어 있습니다. 필요할 때 Stash 목록에서 복원해 주세요.")
+                    return
+                }
+                popOwnStash(ownStash)
+            }
+
+            if (git.branchExistsLocal(taskBranch)) {
+                if (!ui.confirmExistingBranch(taskBranch)) {
+                    restoreAfterAbortedStart(originalBranch, stash)
+                    return WorkflowResult(WorkflowStatus.CANCELLED, "작업 시작을 취소했습니다.")
+                }
+                git.checkout(taskBranch)
+                tryPopStash()
+                val msg = "기존 작업 브랜치 '${taskBranch}'로 이동했습니다."
+                ui.showInfo(msg)
+                return WorkflowResult(WorkflowStatus.SUCCESS, msg, branch = taskBranch)
+            }
+
+            git.checkoutNewBranch(taskBranch)
             tryPopStash()
-            val msg = "기존 작업 브랜치 '${taskBranch}'로 이동했습니다."
+            val msg = "새 작업 브랜치 '${taskBranch}'를 '${baseBranch}'에서 생성했습니다."
             ui.showInfo(msg)
             return WorkflowResult(WorkflowStatus.SUCCESS, msg, branch = taskBranch)
+        } catch (e: Exception) {
+            restoreAfterAbortedStart(originalBranch, stash)
+            throw e
         }
-
-        git.checkoutNewBranch(taskBranch)
-        tryPopStash()
-        val msg = "새 작업 브랜치 '${taskBranch}'를 '${baseBranch}'에서 생성했습니다."
-        ui.showInfo(msg)
-        return WorkflowResult(WorkflowStatus.SUCCESS, msg, branch = taskBranch)
     }
 
     private fun resolveSelectedTargets(choice: MergeTargetChoice): List<String> {
@@ -370,9 +531,10 @@ class WorkflowEngine(
         }
 
         var finalBranch = targets.last()
+        var remoteOutcome: RemoteCleanupOutcome = RemoteCleanupOutcome.None
         if (deleteSourceOnComplete) {
             // Delete while HEAD is still on the merged target so `git branch -d` succeeds even for master-only merges.
-            cleanupTaskBranch(taskBranch, force = false)
+            remoteOutcome = cleanupTaskBranch(taskBranch, force = false, mergedInto = doneTargets)
             if (
                 config.useDevelopBranch &&
                 config.returnToDevelopAfterRelease &&
@@ -397,6 +559,7 @@ class WorkflowEngine(
         }
         val msg = "'$taskBranch' → '$targetsLabel' 병합${pushSuffix} 완료$branchSuffix"
         ui.showInfo(msg)
+        reportRemoteCleanup(taskBranch, remoteOutcome)
         return WorkflowResult(
             status = WorkflowStatus.SUCCESS,
             message = msg,
@@ -442,6 +605,19 @@ class WorkflowEngine(
             listOf(config.masterBranch)
         }
 
+        return try {
+            mergeTaskIntoTargets(taskBranch, selectedTargets, actionLabel)
+        } catch (e: Exception) {
+            restoreBranchAfterError(taskBranch)
+            throw e
+        }
+    }
+
+    private fun mergeTaskIntoTargets(
+        taskBranch: String,
+        selectedTargets: List<String>,
+        actionLabel: String,
+    ): WorkflowResult {
         val targetCounts = selectedTargets.map { target ->
             syncBranch(target)
             target to git.getAheadCommits(target, taskBranch)
@@ -459,9 +635,10 @@ class WorkflowEngine(
                 if (git.getCurrentBranch() != landingBranch) {
                     git.checkout(landingBranch)
                 }
-                cleanupTaskBranch(taskBranch, force = false)
+                val remoteOutcome = cleanupTaskBranch(taskBranch, force = false, mergedInto = selectedTargets)
                 val msg = "'$taskBranch'는 이미 '$targetSummary'에 반영되어 있어 브랜치를 삭제했습니다."
                 ui.showInfo(msg)
+                reportRemoteCleanup(taskBranch, remoteOutcome)
                 return WorkflowResult(WorkflowStatus.SUCCESS, msg, branch = landingBranch)
             }
 
@@ -525,6 +702,8 @@ class WorkflowEngine(
             listOf(config.masterBranch)
         }
 
+        val remoteVerified = tryFetchRemote()
+
         val mergedTarget = candidateBases.firstOrNull { candidate ->
             git.branchExistsLocal(candidate) && git.getAheadCommits(candidate, taskBranch).isEmpty()
         }
@@ -550,19 +729,31 @@ class WorkflowEngine(
             return WorkflowResult(WorkflowStatus.CANCELLED, "브랜치 삭제를 취소했습니다.", branch = taskBranch)
         }
 
-        if (mergedTarget != null) {
+        val remoteOutcome = if (mergedTarget != null) {
             git.checkout(mergedTarget)
-            cleanupTaskBranch(taskBranch, force = false)
+            val outcome = cleanupTaskBranch(
+                taskBranch,
+                force = false,
+                mergedInto = candidateBases,
+                remoteVerified = remoteVerified,
+            )
             if (returnBranch != mergedTarget) {
                 git.checkout(returnBranch)
             }
+            outcome
         } else {
             git.checkout(returnBranch)
-            cleanupTaskBranch(taskBranch, force = true)
+            cleanupTaskBranch(
+                taskBranch,
+                force = true,
+                mergedInto = candidateBases,
+                remoteVerified = remoteVerified,
+            )
         }
 
         val msg = "'$taskBranch' 브랜치를 삭제하고 '$returnBranch'로 이동했습니다."
         ui.showInfo(msg)
+        reportRemoteCleanup(taskBranch, remoteOutcome)
         return WorkflowResult(WorkflowStatus.SUCCESS, msg, branch = returnBranch)
     }
 
@@ -586,6 +777,15 @@ class WorkflowEngine(
         }
 
         val originalBranch = git.getCurrentBranch()
+        return try {
+            releaseDevelopIntoMaster(originalBranch)
+        } catch (e: Exception) {
+            restoreBranchAfterError(originalBranch)
+            throw e
+        }
+    }
+
+    private fun releaseDevelopIntoMaster(originalBranch: String?): WorkflowResult {
         syncBranch(config.developBranch)
         syncBranch(config.masterBranch)
 
@@ -720,12 +920,17 @@ class WorkflowEngine(
         }
 
         var finalBranch = targetBranch
+        var remoteOutcome: RemoteCleanupOutcome = RemoteCleanupOutcome.None
         if (
             ctx?.kind == PendingConflictContext.KIND_MERGE_TO_DEVELOP ||
             ctx?.kind == PendingConflictContext.KIND_MERGE_TO_MASTER
         ) {
             if (ctx.deleteSourceOnComplete) {
-                cleanupTaskBranch(ctx.sourceBranch, force = false)
+                remoteOutcome = cleanupTaskBranch(
+                    ctx.sourceBranch,
+                    force = false,
+                    mergedInto = listOfNotNull(targetBranch),
+                )
                 if (
                     ctx.kind == PendingConflictContext.KIND_MERGE_TO_MASTER &&
                     config.useDevelopBranch &&
@@ -748,6 +953,7 @@ class WorkflowEngine(
         val pushSuffix = if (pushed) " 및 푸시" else ""
         val msg = "충돌 해결 후 '${targetBranch ?: "현재 브랜치"}' 병합 커밋${pushSuffix}를 완료했습니다."
         ui.showInfo(msg)
+        ctx?.let { reportRemoteCleanup(it.sourceBranch, remoteOutcome) }
         return WorkflowResult(WorkflowStatus.SUCCESS, msg, branch = finalBranch)
     }
 
@@ -793,10 +999,24 @@ class WorkflowEngine(
             return WorkflowResult(WorkflowStatus.NOOP, msg)
         }
 
-        val mergedCandidates = localBranches.filter { branch ->
-            branch != currentBranch &&
-                !BranchNamer.isProtectedBranch(branch, config) &&
-                existingBases.any { base -> git.getAheadCommits(base, branch).isEmpty() }
+        val remoteVerified = tryFetchRemote()
+        if (!remoteVerified) {
+            ui.showWarning("원격('${config.remote}')과 동기화하지 못해 이번 정리에서는 원격 브랜치를 삭제하지 않습니다. 로컬 브랜치만 정리합니다.")
+        }
+
+        val mergedCandidates = localBranches.mapNotNull { branch ->
+            if (branch == currentBranch || BranchNamer.isProtectedBranch(branch, config)) {
+                return@mapNotNull null
+            }
+            val containingBase = existingBases.firstOrNull { base -> git.getAheadCommits(base, branch).isEmpty() }
+                ?: return@mapNotNull null
+            // A branch without commits of its own (fresh or fast-forwarded) looks "merged" but may be work that
+            // has not started yet, so it is offered unchecked.
+            if (git.isOnFirstParentChain(containingBase, branch)) {
+                BranchCleanupCandidate(branch, preselected = false, note = NO_OWN_COMMITS_NOTE)
+            } else {
+                BranchCleanupCandidate(branch, preselected = true)
+            }
         }
 
         if (mergedCandidates.isEmpty()) {
@@ -812,14 +1032,25 @@ class WorkflowEngine(
 
         val deleted = mutableListOf<String>()
         val failed = mutableListOf<String>()
+        val remoteNotes = mutableListOf<String>()
         for (branch in selected) {
             try {
-                cleanupTaskBranch(branch, force = false)
+                val outcome = cleanupTaskBranch(
+                    branch,
+                    force = false,
+                    mergedInto = existingBases,
+                    remoteVerified = remoteVerified,
+                )
                 deleted.add(branch)
+                if (remoteVerified) {
+                    describeRemoteCleanup(branch, outcome)?.let { remoteNotes.add(it) }
+                }
             } catch (e: Exception) {
                 failed.add("$branch (${e.message ?: e::class.java.simpleName})")
             }
         }
+
+        remoteNotes.forEach { ui.showWarning(it) }
 
         if (failed.isNotEmpty()) {
             val msg = "완료된 작업 브랜치 ${deleted.size}개 정리, ${failed.size}개 실패: ${failed.joinToString(", ")}"

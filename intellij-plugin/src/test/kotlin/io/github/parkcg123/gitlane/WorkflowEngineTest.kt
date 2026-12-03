@@ -2,6 +2,8 @@ package io.github.parkcg123.gitlane
 
 import io.github.parkcg123.gitlane.config.FlowConfig
 import io.github.parkcg123.gitlane.git.GitRunner
+import io.github.parkcg123.gitlane.git.GitRunnerException
+import io.github.parkcg123.gitlane.workflow.BranchCleanupCandidate
 import io.github.parkcg123.gitlane.workflow.ConflictPromptChoice
 import io.github.parkcg123.gitlane.workflow.MergeTargetChoice
 import io.github.parkcg123.gitlane.workflow.MergeToDevelopChoice
@@ -85,8 +87,12 @@ class WorkflowEngineTest {
             returnBranch: String,
         ): Boolean = deleteTaskConfirm
 
-        override fun promptSelectBranchesToDelete(branches: List<String>): List<String>? =
-            selectedBranchesToDelete(branches)
+        var lastCleanupCandidates: List<BranchCleanupCandidate> = emptyList()
+
+        override fun promptSelectBranchesToDelete(candidates: List<BranchCleanupCandidate>): List<String>? {
+            lastCleanupCandidates = candidates
+            return selectedBranchesToDelete(candidates.map { it.branch })
+        }
 
         override fun confirmReleaseToMaster(
             developBranch: String,
@@ -816,5 +822,272 @@ class WorkflowEngineTest {
         val blocked = engine.mergeToDevelop()
         assertEquals(WorkflowStatus.BLOCKED, blocked.status)
         assertTrue(blocked.message.contains("[미추적] hidden_temp.txt"))
+    }
+
+    // ---- Remote branch deletion safety ----
+
+    private fun commitFile(cwd: Path, file: String, content: String, message: String) {
+        Files.writeString(cwd.resolve(file), content)
+        runGit(cwd, "add", file)
+        runGit(cwd, "commit", "-m", message)
+    }
+
+    private fun remoteBranchExists(origin: Path, branch: String): Boolean =
+        runCatching { runGit(origin, "show-ref", "--verify", "--quiet", "refs/heads/$branch") }.isSuccess
+
+    /** Makes local `branch` diverge from origin so `pull --ff-only` fails during sync. */
+    private fun divergeBranch(fixture: RepoFixture, branch: String) {
+        val current = runGit(fixture.work, "symbolic-ref", "--short", "HEAD")
+        runGit(fixture.work, "checkout", branch)
+        commitFile(fixture.work, "local_$branch.txt", "local only\n", "local: $branch only")
+        runGit(fixture.work, "checkout", current)
+
+        runGit(fixture.peer, "fetch", "origin")
+        runGit(fixture.peer, "checkout", "-B", branch, "origin/$branch")
+        commitFile(fixture.peer, "peer_$branch.txt", "peer only\n", "peer: $branch only")
+        runGit(fixture.peer, "push", "origin", branch)
+    }
+
+    @Test
+    fun `deletes the remote task branch when its tip is already merged into origin develop`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(taskName = "remote_clean", mergeChoice = MergeToDevelopChoice.DELETE)
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        engine.startTask()
+        commitFile(fixture.work, "clean.txt", "clean\n", "feat: clean")
+        runGit(fixture.work, "push", "-u", "origin", "20261119_remote_clean")
+
+        val res = engine.mergeToDevelop()
+        assertEquals(WorkflowStatus.SUCCESS, res.status)
+        assertFalse(git.branchExistsLocal("20261119_remote_clean"))
+        assertFalse(remoteBranchExists(fixture.origin, "20261119_remote_clean"))
+        assertTrue(ui.warningMessages.isEmpty())
+    }
+
+    @Test
+    fun `keeps the remote task branch when it has commits pushed from elsewhere`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(taskName = "remote_guard", mergeChoice = MergeToDevelopChoice.DELETE)
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        engine.startTask()
+        commitFile(fixture.work, "mine.txt", "mine\n", "feat: mine")
+        runGit(fixture.work, "push", "-u", "origin", "20261119_remote_guard")
+
+        runGit(fixture.peer, "fetch", "origin")
+        runGit(fixture.peer, "checkout", "-b", "20261119_remote_guard", "origin/20261119_remote_guard")
+        commitFile(fixture.peer, "theirs.txt", "theirs\n", "feat: pushed from elsewhere")
+        runGit(fixture.peer, "push", "origin", "20261119_remote_guard")
+
+        val res = engine.mergeToDevelop()
+        assertEquals(WorkflowStatus.SUCCESS, res.status)
+        assertFalse(git.branchExistsLocal("20261119_remote_guard"))
+        assertTrue(remoteBranchExists(fixture.origin, "20261119_remote_guard"))
+        assertTrue(ui.warningMessages.any { it.contains("병합되지 않은 커밋 1개") })
+    }
+
+    @Test
+    fun `deleteTaskBranch keeps the remote branch when the merge exists only in an unpushed local develop`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(taskName = "local_only_merge")
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        engine.startTask()
+        commitFile(fixture.work, "local.txt", "local\n", "feat: local only merge")
+        runGit(fixture.work, "push", "-u", "origin", "20261119_local_only_merge")
+        runGit(fixture.work, "checkout", "develop")
+        runGit(fixture.work, "merge", "--no-ff", "--no-edit", "20261119_local_only_merge")
+        runGit(fixture.work, "checkout", "20261119_local_only_merge")
+
+        val res = engine.deleteTaskBranch()
+        assertEquals(WorkflowStatus.SUCCESS, res.status)
+        assertFalse(git.branchExistsLocal("20261119_local_only_merge"))
+        assertTrue(remoteBranchExists(fixture.origin, "20261119_local_only_merge"))
+        assertTrue(ui.warningMessages.any { it.contains("병합되지 않은 커밋") })
+    }
+
+    @Test
+    fun `cleanupMergedBranches leaves branches without own commits unchecked`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(
+            taskName = "merged_done",
+            mergeTargetChoice = MergeTargetChoice.DEVELOP,
+            mergeChoice = MergeToDevelopChoice.KEEP,
+        )
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        engine.startTask()
+        commitFile(fixture.work, "a.txt", "a\n", "feat: a")
+        engine.mergeToDevelop()
+        git.checkout("develop")
+        runGit(fixture.work, "branch", "20261119_fresh_start")
+
+        ui.selectedBranchesToDelete = { null }
+        val res = engine.cleanupMergedBranches()
+        assertEquals(WorkflowStatus.CANCELLED, res.status)
+        val byName = ui.lastCleanupCandidates.associateBy { it.branch }
+        assertEquals(true, byName["20261119_merged_done"]?.preselected)
+        assertEquals(false, byName["20261119_fresh_start"]?.preselected)
+        assertTrue(byName["20261119_fresh_start"]?.note != null)
+    }
+
+    @Test
+    fun `cleanupMergedBranches does not delete remote branches when the remote cannot be synchronized`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(
+            taskName = "offline_cleanup",
+            mergeTargetChoice = MergeTargetChoice.DEVELOP,
+            mergeChoice = MergeToDevelopChoice.KEEP,
+        )
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        engine.startTask()
+        commitFile(fixture.work, "b.txt", "b\n", "feat: b")
+        runGit(fixture.work, "push", "-u", "origin", "20261119_offline_cleanup")
+        engine.mergeToDevelop()
+        git.checkout("develop")
+
+        runGit(fixture.work, "remote", "set-url", "origin", root.resolve("missing.git").toString())
+        val res = engine.cleanupMergedBranches()
+        assertEquals(WorkflowStatus.SUCCESS, res.status)
+        assertFalse(git.branchExistsLocal("20261119_offline_cleanup"))
+        assertTrue(remoteBranchExists(fixture.origin, "20261119_offline_cleanup"))
+        assertTrue(ui.warningMessages.any { it.contains("동기화하지 못해") })
+    }
+
+    // ---- startTask stash recovery and error restore ----
+
+    private fun dirtySideBranch(fixture: RepoFixture) {
+        runGit(fixture.work, "checkout", "-b", "side")
+        Files.writeString(fixture.work.resolve("app.txt"), "dirty edit\n")
+        Files.writeString(fixture.work.resolve("note.txt"), "untracked\n")
+    }
+
+    private fun assertRestoredOnSide(fixture: RepoFixture, git: GitRunner) {
+        assertEquals("side", git.getCurrentBranch())
+        assertEquals("", runGit(fixture.work, "stash", "list"))
+        assertEquals("dirty edit\n", Files.readString(fixture.work.resolve("app.txt")))
+        assertEquals("untracked\n", Files.readString(fixture.work.resolve("note.txt")))
+    }
+
+    @Test
+    fun `restores the auto-stash on the original branch when the task name prompt is cancelled`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        dirtySideBranch(fixture)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(taskName = null, dirtyStart = true)
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        val res = engine.startTask()
+        assertEquals(WorkflowStatus.CANCELLED, res.status)
+        assertRestoredOnSide(fixture, git)
+        assertTrue(ui.infoMessages.any { it.contains("다시 복원했습니다") })
+    }
+
+    @Test
+    fun `restores the auto-stash when moving to an existing branch is cancelled`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        dirtySideBranch(fixture)
+        runGit(fixture.work, "branch", "20261119_dup_task", "develop")
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(taskName = "dup_task", dirtyStart = true, existingBranch = false)
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        val res = engine.startTask()
+        assertEquals(WorkflowStatus.CANCELLED, res.status)
+        assertRestoredOnSide(fixture, git)
+    }
+
+    @Test
+    fun `restores the auto-stash and keeps the original error when syncing the base branch fails`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        dirtySideBranch(fixture)
+        divergeBranch(fixture, "develop")
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(dirtyStart = true)
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        val ex = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException::class.java) {
+            engine.startTask()
+        }
+        assertTrue(ex.message.orEmpty().contains("분기되어"))
+        assertRestoredOnSide(fixture, git)
+    }
+
+    @Test
+    fun `tells the user where the changes are when restoring onto the task branch is declined`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        dirtySideBranch(fixture)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(dirtyStart = true, stashMessage = "wip: keep for later", popStash = false)
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        val res = engine.startTask()
+        assertEquals(WorkflowStatus.SUCCESS, res.status)
+        assertEquals("20261119_login_fix", git.getCurrentBranch())
+        assertTrue(runGit(fixture.work, "stash", "list").contains("wip: keep for later"))
+        assertTrue(ui.infoMessages.any { it.contains("Stash 'wip: keep for later'") })
+    }
+
+    @Test
+    fun `mergeToDevelop returns to the task branch when syncing a later target fails`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi(taskName = "restore_on_error", mergeTargetChoice = MergeTargetChoice.BOTH)
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        engine.startTask()
+        commitFile(fixture.work, "task.txt", "task\n", "feat: task")
+        git.ensureLocalBranch("master", "origin")
+        divergeBranch(fixture, "master")
+
+        val ex = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException::class.java) {
+            engine.mergeToDevelop()
+        }
+        assertTrue(ex.message.orEmpty().contains("분기되어"))
+        assertEquals("20261119_restore_on_error", git.getCurrentBranch())
+    }
+
+    @Test
+    fun `releaseToMaster returns to the original branch when syncing master fails`(@TempDir root: Path) {
+        val fixture = createFixture(root)
+        val git = GitRunner(fixture.work)
+        val ui = ScriptedUi()
+        val engine = WorkflowEngine(git, ui, FlowConfig()) { fixedDate }
+
+        runGit(fixture.work, "checkout", "-b", "side")
+        git.ensureLocalBranch("master", "origin")
+        divergeBranch(fixture, "master")
+
+        val ex = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException::class.java) {
+            engine.releaseToMaster()
+        }
+        assertTrue(ex.message.orEmpty().contains("분기되어"))
+        assertEquals("side", git.getCurrentBranch())
+    }
+
+    @Test
+    fun `aborts an unresponsive remote with a clear timeout message`(@TempDir root: Path) {
+        val repo = root.resolve("timeout-repo")
+        Files.createDirectories(repo)
+        runGit(repo, "init")
+        runGit(repo, "remote", "add", "slow", "ssh://git@example.invalid/repo.git")
+        // The fake ssh command just hangs, simulating a stalled network or credential prompt.
+        runGit(repo, "config", "core.sshCommand", "sh -c \"sleep 5\"")
+
+        val git = GitRunner(repo, networkTimeoutMs = 300)
+        val started = System.nanoTime()
+        val ex = org.junit.jupiter.api.Assertions.assertThrows(GitRunnerException::class.java) {
+            git.fetch("slow")
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue(ex.message.orEmpty().contains("초 안에 끝나지 않아"))
+        assertTrue(elapsedMs < 4_000, "timeout should abort promptly, took ${elapsedMs}ms")
     }
 }

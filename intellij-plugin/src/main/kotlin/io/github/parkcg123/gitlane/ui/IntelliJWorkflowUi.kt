@@ -14,6 +14,7 @@ import com.intellij.ui.components.JBScrollPane
 import git4idea.merge.GitConflictResolver
 import git4idea.repo.GitRepositoryManager
 import io.github.parkcg123.gitlane.naming.BranchNamer
+import io.github.parkcg123.gitlane.workflow.BranchCleanupCandidate
 import io.github.parkcg123.gitlane.workflow.ConflictPromptChoice
 import io.github.parkcg123.gitlane.workflow.MergeTargetChoice
 import io.github.parkcg123.gitlane.workflow.MergeToDevelopChoice
@@ -412,11 +413,13 @@ class IntelliJWorkflowUi(
         project.service<PendingConflictStateService>().set(repoRoot, context)
     }
 
-    override fun promptSelectBranchesToDelete(branches: List<String>): List<String>? {
+    override fun promptSelectBranchesToDelete(candidates: List<BranchCleanupCandidate>): List<String>? {
+        val branches = candidates.map { it.branch }
         return runOnEdtAndGet {
             val checkList = CheckBoxList<String>()
-            branches.forEach { branch ->
-                checkList.addItem(branch, branch, true)
+            candidates.forEach { candidate ->
+                val text = candidate.note?.let { "${candidate.branch}  —  $it" } ?: candidate.branch
+                checkList.addItem(candidate.branch, text, candidate.preselected)
             }
             val dialog = object : DialogWrapper(project) {
                 init {
@@ -429,7 +432,7 @@ class IntelliJWorkflowUi(
                 override fun createCenterPanel(): javax.swing.JComponent {
                     val panel = javax.swing.JPanel(java.awt.BorderLayout(0, 8))
                     panel.add(
-                        javax.swing.JLabel("이미 병합 완료된 작업 브랜치만 표시됩니다. 삭제할 브랜치를 선택하세요."),
+                        javax.swing.JLabel("이미 병합 완료된 작업 브랜치만 표시됩니다. 자체 커밋이 없는 브랜치는 새 작업일 수 있어 기본 해제됩니다."),
                         java.awt.BorderLayout.NORTH,
                     )
                     val scrollPane = JBScrollPane(checkList)

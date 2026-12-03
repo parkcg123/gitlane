@@ -47,10 +47,45 @@ function pickNonEmptyString(value: unknown): string | undefined {
   return undefined;
 }
 
+const MAX_SEPARATOR_LENGTH = 2;
+
+/**
+ * A separator is embedded into the branch name, so it must itself be safe inside a Git ref.
+ */
+export function isValidSeparator(separator: string): boolean {
+  if (separator.length === 0 || separator.length > MAX_SEPARATOR_LENGTH) {
+    return false;
+  }
+  for (let i = 0; i < separator.length; i++) {
+    const code = separator.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      return false;
+    }
+  }
+  if (/\s/.test(separator) || /[/~^:?*[\\]/.test(separator)) {
+    return false;
+  }
+  return !separator.includes('..') && !separator.includes('@{');
+}
+
 function mergePartialConfig(
   base: FlowConfig,
-  overrides: Partial<Record<keyof FlowConfig, unknown>>
+  overrides: Partial<Record<keyof FlowConfig, unknown>>,
+  warnings: string[] = [],
+  sourceName = 'IDE 설정'
 ): FlowConfig {
+  const rawSeparator = pickNonEmptyString(overrides.separator);
+  let separator = base.separator;
+  if (rawSeparator !== undefined) {
+    if (isValidSeparator(rawSeparator)) {
+      separator = rawSeparator;
+    } else {
+      warnings.push(
+        `${sourceName}의 separator 값('${rawSeparator}')은 브랜치 이름에 사용할 수 없어 '${base.separator}'를 사용합니다. (최대 ${MAX_SEPARATOR_LENGTH}자, 공백 및 / ~ ^ : ? * [ \\ .. 사용 불가)`
+      );
+    }
+  }
+
   return {
     useDevelopBranch:
       typeof overrides.useDevelopBranch === 'boolean'
@@ -60,7 +95,7 @@ function mergePartialConfig(
     masterBranch: pickNonEmptyString(overrides.masterBranch) ?? base.masterBranch,
     remote: pickNonEmptyString(overrides.remote) ?? base.remote,
     dateFormat: overrides.dateFormat === 'YYYYMMDD' ? 'YYYYMMDD' : base.dateFormat,
-    separator: pickNonEmptyString(overrides.separator) ?? base.separator,
+    separator,
     returnToDevelopAfterRelease:
       typeof overrides.returnToDevelopAfterRelease === 'boolean'
         ? overrides.returnToDevelopAfterRelease
@@ -143,36 +178,47 @@ export function loadRepoConfig(
   repoRoot: string,
   ideOverrides?: Partial<FlowConfig>
 ): LoadedConfigResult {
+  const warnings: string[] = [];
   const withIde = ideOverrides
-    ? mergePartialConfig(DEFAULT_FLOW_CONFIG, ideOverrides)
+    ? mergePartialConfig(DEFAULT_FLOW_CONFIG, ideOverrides, warnings)
     : { ...DEFAULT_FLOW_CONFIG };
+  const withWarnings = (config: FlowConfig, extra?: string): LoadedConfigResult => {
+    const all = extra ? [...warnings, extra] : warnings;
+    return all.length > 0 ? { config, warning: all.join('\n') } : { config };
+  };
 
   const configPath = resolveRepoConfigReadPath(repoRoot);
   if (!configPath) {
-    return { config: withIde };
+    return withWarnings(withIde);
   }
 
   const displayName =
     path.basename(configPath) === LOCAL_CONFIG_FILENAME ? `.git/${LOCAL_CONFIG_FILENAME}` : CONFIG_FILENAME;
 
   try {
-    const raw = fs.readFileSync(configPath, 'utf8');
+    // Editors on Windows often save JSON with a UTF-8 BOM, which JSON.parse rejects.
+    const raw = fs.readFileSync(configPath, 'utf8').replace(/^﻿/, '');
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {
-        config: withIde,
-        warning: `${displayName} 형식이 올바른 JSON 객체가 아닙니다. 기본 설정을 사용합니다.`,
-      };
+      return withWarnings(
+        withIde,
+        `${displayName} 형식이 올바른 JSON 객체가 아닙니다. 기본 설정을 사용합니다.`
+      );
     }
 
-    return {
-      config: mergePartialConfig(withIde, parsed as Partial<Record<keyof FlowConfig, unknown>>),
-    };
+    return withWarnings(
+      mergePartialConfig(
+        withIde,
+        parsed as Partial<Record<keyof FlowConfig, unknown>>,
+        warnings,
+        displayName
+      )
+    );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return {
-      config: withIde,
-      warning: `${displayName} 파일을 읽는 중 오류가 발생했습니다 (${message}). 기본 설정을 사용합니다.`,
-    };
+    return withWarnings(
+      withIde,
+      `${displayName} 파일을 읽는 중 오류가 발생했습니다 (${message}). 기본 설정을 사용합니다.`
+    );
   }
 }

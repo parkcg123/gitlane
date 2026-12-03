@@ -24,6 +24,32 @@ export interface WorkflowResult {
   conflictedFiles?: string[];
 }
 
+export interface BranchCleanupCandidate {
+  branch: string;
+  /** Whether the branch should be checked by default in the selection UI. */
+  preselected: boolean;
+  /** Optional hint shown next to the branch (e.g. why it is not preselected). */
+  note?: string;
+}
+
+export const NO_OWN_COMMITS_NOTE = '자체 커밋 없음 (새 브랜치이거나 fast-forward 병합)';
+
+type RemoteCleanupOutcome =
+  | { kind: 'none' }
+  | { kind: 'deleted' }
+  | { kind: 'kept-unmerged'; aheadCount: number }
+  | { kind: 'kept-unverified' }
+  | { kind: 'failed'; detail: string };
+
+interface CleanupTaskBranchOptions {
+  /** `-D` instead of `-d`; the user explicitly confirmed deleting unmerged work (local and remote). */
+  force: boolean;
+  /** Base branches the task branch was merged into; the remote branch is deleted only when contained in one of them on the remote. */
+  mergedInto: string[];
+  /** False when the remote could not be synchronized, so the remote branch state cannot be trusted. */
+  remoteVerified?: boolean;
+}
+
 export interface WorkflowUI {
   promptStartBaseBranch(developBranch: string, masterBranch: string): Promise<StartBaseChoice>;
   promptTaskName(datePrefix: string): Promise<string | undefined>;
@@ -50,7 +76,7 @@ export interface WorkflowUI {
     unmergedCommitCount: number,
     returnBranch: string
   ): Promise<boolean>;
-  promptSelectBranchesToDelete(branches: string[]): Promise<string[] | undefined>;
+  promptSelectBranchesToDelete(candidates: BranchCleanupCandidate[]): Promise<string[] | undefined>;
   confirmReleaseToMaster(
     developBranch: string,
     masterBranch: string,
@@ -154,23 +180,187 @@ export class WorkflowService {
     return `커밋되지 않은 변경사항이 있습니다. 먼저 커밋하거나 Stash한 뒤 다시 시도해 주세요.\n감지된 항목:\n${this.formatDirtyFilesPreview(changedFiles, 5)}`;
   }
 
-  private async cleanupTaskBranch(taskBranch: string, force = false): Promise<void> {
-    await this.git.deleteLocalBranch(taskBranch, force);
+  /**
+   * Fetches the remote when present. Returns false when a remote exists but could not be synchronized.
+   */
+  private async tryFetchRemote(): Promise<boolean> {
+    if (!(await this.git.hasRemote(this.config.remote))) {
+      return true;
+    }
+    try {
+      await this.git.fetch(this.config.remote);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Deletes the local task branch, then deletes the remote branch only when its tip is already contained
+   * in one of the merged base branches on the remote (so commits pushed from elsewhere are never lost).
+   */
+  private async cleanupTaskBranch(
+    taskBranch: string,
+    options: CleanupTaskBranchOptions
+  ): Promise<RemoteCleanupOutcome> {
+    await this.git.deleteLocalBranch(taskBranch, options.force);
+
+    const remote = this.config.remote;
     if (
-      (await this.git.hasRemote(this.config.remote)) &&
-      (await this.git.branchExistsRemote(this.config.remote, taskBranch))
+      !(await this.git.hasRemote(remote)) ||
+      !(await this.git.branchExistsRemote(remote, taskBranch))
     ) {
-      try {
-        await this.git.deleteRemoteBranch(this.config.remote, taskBranch);
-      } catch {
-        // Remote branch deletion is best-effort after local cleanup.
+      return { kind: 'none' };
+    }
+
+    if (!options.force) {
+      if (options.remoteVerified === false) {
+        return { kind: 'kept-unverified' };
       }
+      const remoteRef = `${remote}/${taskBranch}`;
+      let minAhead: number | undefined;
+      for (const base of options.mergedInto) {
+        if (!(await this.git.branchExistsRemote(remote, base))) {
+          continue;
+        }
+        const ahead = (await this.git.getAheadCommits(`${remote}/${base}`, remoteRef)).length;
+        minAhead = minAhead === undefined ? ahead : Math.min(minAhead, ahead);
+        if (ahead === 0) {
+          break;
+        }
+      }
+      if (minAhead === undefined) {
+        return { kind: 'kept-unverified' };
+      }
+      if (minAhead > 0) {
+        return { kind: 'kept-unmerged', aheadCount: minAhead };
+      }
+    }
+
+    try {
+      await this.git.deleteRemoteBranch(remote, taskBranch);
+      return { kind: 'deleted' };
+    } catch (err) {
+      return { kind: 'failed', detail: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private describeRemoteCleanup(taskBranch: string, outcome: RemoteCleanupOutcome): string | undefined {
+    const remoteRef = `${this.config.remote}/${taskBranch}`;
+    switch (outcome.kind) {
+      case 'kept-unmerged':
+        return `원격 '${remoteRef}'에 병합되지 않은 커밋 ${outcome.aheadCount}개가 있어 원격 브랜치는 삭제하지 않았습니다. 다른 곳에서 푸시한 작업인지 확인해 주세요.`;
+      case 'kept-unverified':
+        return `원격 '${remoteRef}'의 병합 여부를 확인할 수 없어(원격 동기화 실패 또는 원격 기준 브랜치 없음) 원격 브랜치는 삭제하지 않았습니다.`;
+      case 'failed':
+        return `원격 '${remoteRef}' 삭제에 실패했습니다: ${outcome.detail}`;
+      default:
+        return undefined;
+    }
+  }
+
+  private async reportRemoteCleanup(taskBranch: string, outcome: RemoteCleanupOutcome): Promise<void> {
+    const note = this.describeRemoteCleanup(taskBranch, outcome);
+    if (note) {
+      await this.ui.showWarning(note);
     }
   }
 
   private async restoreBranchIfExists(branch: string | null | undefined): Promise<void> {
     if (branch && (await this.git.branchExistsLocal(branch))) {
       await this.git.checkout(branch);
+    }
+  }
+
+  /**
+   * Best-effort return to the branch the user started from after an unexpected error.
+   * Never throws, and never touches an in-progress merge or a dirty working tree.
+   */
+  private async restoreBranchAfterError(branch: string | null | undefined): Promise<void> {
+    if (!branch) {
+      return;
+    }
+    try {
+      if (await this.git.isMergeInProgress()) {
+        return;
+      }
+      if ((await this.git.getCurrentBranch()) === branch) {
+        return;
+      }
+      if (!(await this.git.branchExistsLocal(branch))) {
+        return;
+      }
+      if ((await this.git.getUncommittedChanges()).length > 0) {
+        return;
+      }
+      await this.git.checkout(branch);
+    } catch {
+      // Keep the original error visible; restoring is only a convenience.
+    }
+  }
+
+  /**
+   * Pops the stash created by startTask, but only if it is still on top of the stash stack.
+   * Returns true when the changes were restored.
+   */
+  private async popOwnStash(stash: { oid: string; name: string }): Promise<boolean> {
+    if ((await this.git.getStashHeadOid()) !== stash.oid) {
+      await this.ui.showWarning(
+        `임시 저장(Stash) 목록이 변경되어 자동 복원하지 않았습니다. Stash '${stash.name}'을(를) 수동으로 복원해 주세요.`
+      );
+      return false;
+    }
+    try {
+      await this.git.stashPop();
+      return true;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      await this.ui.showWarning(
+        `임시 저장(Stash) 복원 중 충돌 또는 오류가 발생했습니다. Stash '${stash.name}'은(는) 목록에 남아 있으니 수동으로 확인해 주세요: ${detail}`
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Undoes a cancelled or failed startTask: returns to the original branch and restores the auto-stash there.
+   * Never throws.
+   */
+  private async restoreAfterAbortedStart(
+    originalBranch: string | null,
+    stash: { oid: string; name: string } | undefined
+  ): Promise<void> {
+    let onOriginal = false;
+    try {
+      if (originalBranch) {
+        const current = await this.git.getCurrentBranch();
+        if (current !== originalBranch && (await this.git.branchExistsLocal(originalBranch))) {
+          await this.git.checkout(originalBranch);
+        }
+        onOriginal = (await this.git.getCurrentBranch()) === originalBranch;
+      }
+    } catch {
+      onOriginal = false;
+    }
+
+    if (!stash) {
+      return;
+    }
+
+    try {
+      if (!onOriginal) {
+        await this.ui.showWarning(
+          `원래 브랜치로 돌아가지 못해 변경사항을 자동 복원하지 않았습니다. 변경사항은 Stash '${stash.name}'에 보관되어 있습니다.`
+        );
+        return;
+      }
+      if (await this.popOwnStash(stash)) {
+        await this.ui.showInfo(
+          `임시 저장(Stash)했던 변경사항을 '${originalBranch}' 브랜치에 다시 복원했습니다.`
+        );
+      }
+    } catch {
+      // UI notification failures must not mask the original outcome.
     }
   }
 
@@ -229,7 +419,7 @@ export class WorkflowService {
     }
 
     const originalBranch = await this.git.getCurrentBranch();
-    let stashed = false;
+    let stash: { oid: string; name: string } | undefined;
     const changedFiles = await this.git.getUncommittedChanges();
     if (changedFiles.length > 0) {
       const date = formatLocalDate(this.nowProvider());
@@ -242,77 +432,72 @@ export class WorkflowService {
         return { status: 'cancelled', message: '작업 시작을 취소했습니다.' };
       }
       const stashMessage = rawStashMessage.trim() || defaultMessage;
-      const created = await this.git.stashPush(stashMessage);
-      if (!created) {
+      const stashOid = await this.git.stashPush(stashMessage);
+      if (!stashOid) {
         const preview = this.formatDirtyFilesPreview(changedFiles, 5);
         const msg = `변경사항을 임시 저장(Stash)하지 못했습니다(예: 서브모듈 변경 등). Git 상태를 직접 확인한 뒤 다시 시도해 주세요.\n${preview}`;
         await this.ui.showWarning(msg);
         return { status: 'blocked', message: msg };
       }
-      stashed = true;
+      stash = { oid: stashOid, name: stashMessage };
     }
 
-    await this.syncBranch(baseBranch);
+    try {
+      await this.syncBranch(baseBranch);
 
-    const now = this.nowProvider();
-    const datePrefix = `${formatLocalDate(now)}${this.config.separator || '_'}`;
-    const rawName = await this.ui.promptTaskName(datePrefix);
+      const now = this.nowProvider();
+      const datePrefix = `${formatLocalDate(now)}${this.config.separator || '_'}`;
+      const rawName = await this.ui.promptTaskName(datePrefix);
 
-    if (rawName === undefined) {
-      if (originalBranch && originalBranch !== baseBranch) {
-        await this.restoreBranchIfExists(originalBranch);
-      }
-      return { status: 'cancelled', message: '작업 시작을 취소했습니다.' };
-    }
-
-    const validationError = validateTaskName(rawName, this.config.separator);
-    if (validationError) {
-      if (originalBranch && originalBranch !== baseBranch) {
-        await this.restoreBranchIfExists(originalBranch);
-      }
-      await this.ui.showError(validationError);
-      return { status: 'blocked', message: validationError };
-    }
-
-    const taskBranch = buildTaskBranchName(rawName, this.config, now);
-
-    const tryPopStash = async (): Promise<void> => {
-      if (!stashed) {
-        return;
-      }
-      if (!(await this.ui.confirmPopStash(taskBranch))) {
-        return;
-      }
-      try {
-        await this.git.stashPop();
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        await this.ui.showWarning(
-          `임시 저장(Stash) 복원 중 충돌 또는 오류가 발생했습니다. Stash 목록에서 수동으로 확인해 주세요: ${detail}`
-        );
-      }
-    };
-
-    if (await this.git.branchExistsLocal(taskBranch)) {
-      const existingChoice = await this.ui.confirmExistingBranch(taskBranch);
-      if (existingChoice === 'cancel') {
-        if (originalBranch && originalBranch !== baseBranch) {
-          await this.restoreBranchIfExists(originalBranch);
-        }
+      if (rawName === undefined) {
+        await this.restoreAfterAbortedStart(originalBranch, stash);
         return { status: 'cancelled', message: '작업 시작을 취소했습니다.' };
       }
-      await this.git.checkout(taskBranch);
+
+      const validationError = validateTaskName(rawName, this.config.separator);
+      if (validationError) {
+        await this.restoreAfterAbortedStart(originalBranch, stash);
+        await this.ui.showError(validationError);
+        return { status: 'blocked', message: validationError };
+      }
+
+      const taskBranch = buildTaskBranchName(rawName, this.config, now);
+
+      const tryPopStash = async (): Promise<void> => {
+        if (!stash) {
+          return;
+        }
+        if (!(await this.ui.confirmPopStash(taskBranch))) {
+          await this.ui.showInfo(
+            `변경사항은 Stash '${stash.name}'에 보관되어 있습니다. 필요할 때 Stash 목록에서 복원해 주세요.`
+          );
+          return;
+        }
+        await this.popOwnStash(stash);
+      };
+
+      if (await this.git.branchExistsLocal(taskBranch)) {
+        const existingChoice = await this.ui.confirmExistingBranch(taskBranch);
+        if (existingChoice === 'cancel') {
+          await this.restoreAfterAbortedStart(originalBranch, stash);
+          return { status: 'cancelled', message: '작업 시작을 취소했습니다.' };
+        }
+        await this.git.checkout(taskBranch);
+        await tryPopStash();
+        const msg = `기존 작업 브랜치 '${taskBranch}'로 이동했습니다.`;
+        await this.ui.showInfo(msg);
+        return { status: 'success', branch: taskBranch, message: msg };
+      }
+
+      await this.git.checkoutNewBranch(taskBranch);
       await tryPopStash();
-      const msg = `기존 작업 브랜치 '${taskBranch}'로 이동했습니다.`;
+      const msg = `새 작업 브랜치 '${taskBranch}'를 '${baseBranch}'에서 생성했습니다.`;
       await this.ui.showInfo(msg);
       return { status: 'success', branch: taskBranch, message: msg };
+    } catch (err) {
+      await this.restoreAfterAbortedStart(originalBranch, stash);
+      throw err;
     }
-
-    await this.git.checkoutNewBranch(taskBranch);
-    await tryPopStash();
-    const msg = `새 작업 브랜치 '${taskBranch}'를 '${baseBranch}'에서 생성했습니다.`;
-    await this.ui.showInfo(msg);
-    return { status: 'success', branch: taskBranch, message: msg };
   }
 
   private resolveSelectedTargets(choice: MergeTargetChoice): string[] {
@@ -382,9 +567,13 @@ export class WorkflowService {
     }
 
     let finalBranch = params.targets[params.targets.length - 1];
+    let remoteOutcome: RemoteCleanupOutcome = { kind: 'none' };
     if (params.deleteSourceOnComplete) {
       // Delete while HEAD is still on the merged target so `git branch -d` succeeds even for master-only merges.
-      await this.cleanupTaskBranch(params.taskBranch, false);
+      remoteOutcome = await this.cleanupTaskBranch(params.taskBranch, {
+        force: false,
+        mergedInto: doneTargets,
+      });
       if (
         this.config.useDevelopBranch &&
         this.config.returnToDevelopAfterRelease &&
@@ -407,6 +596,7 @@ export class WorkflowService {
       : `, '${params.taskBranch}' 유지`;
     const msg = `'${params.taskBranch}' → '${targetsLabel}' 병합${pushSuffix} 완료${branchSuffix}`;
     await this.ui.showInfo(msg);
+    await this.reportRemoteCleanup(params.taskBranch, remoteOutcome);
     return {
       status: 'success',
       branch: finalBranch,
@@ -460,6 +650,19 @@ export class WorkflowService {
       selectedTargets = [this.config.masterBranch];
     }
 
+    try {
+      return await this.mergeTaskIntoTargets(taskBranch, selectedTargets, actionLabel);
+    } catch (err) {
+      await this.restoreBranchAfterError(taskBranch);
+      throw err;
+    }
+  }
+
+  private async mergeTaskIntoTargets(
+    taskBranch: string,
+    selectedTargets: string[],
+    actionLabel: string
+  ): Promise<WorkflowResult> {
     const targetCounts: Array<{ branch: string; commits: string[] }> = [];
     for (const target of selectedTargets) {
       await this.syncBranch(target);
@@ -479,9 +682,13 @@ export class WorkflowService {
         if ((await this.git.getCurrentBranch()) !== landingBranch) {
           await this.git.checkout(landingBranch);
         }
-        await this.cleanupTaskBranch(taskBranch, false);
+        const remoteOutcome = await this.cleanupTaskBranch(taskBranch, {
+          force: false,
+          mergedInto: selectedTargets,
+        });
         const msg = `'${taskBranch}'는 이미 '${targetSummary}'에 반영되어 있어 브랜치를 삭제했습니다.`;
         await this.ui.showInfo(msg);
+        await this.reportRemoteCleanup(taskBranch, remoteOutcome);
         return { status: 'success', branch: landingBranch, message: msg };
       }
 
@@ -552,6 +759,8 @@ export class WorkflowService {
       ? [this.config.developBranch, this.config.masterBranch]
       : [this.config.masterBranch];
 
+    const remoteVerified = await this.tryFetchRemote();
+
     let mergedTarget: string | undefined;
     for (const candidate of candidateBases) {
       if (await this.git.branchExistsLocal(candidate)) {
@@ -598,19 +807,29 @@ export class WorkflowService {
       return { status: 'cancelled', branch: taskBranch, message: '브랜치 삭제를 취소했습니다.' };
     }
 
+    let remoteOutcome: RemoteCleanupOutcome;
     if (mergedTarget) {
       await this.git.checkout(mergedTarget);
-      await this.cleanupTaskBranch(taskBranch, false);
+      remoteOutcome = await this.cleanupTaskBranch(taskBranch, {
+        force: false,
+        mergedInto: candidateBases,
+        remoteVerified,
+      });
       if (returnBranch !== mergedTarget) {
         await this.git.checkout(returnBranch);
       }
     } else {
       await this.git.checkout(returnBranch);
-      await this.cleanupTaskBranch(taskBranch, true);
+      remoteOutcome = await this.cleanupTaskBranch(taskBranch, {
+        force: true,
+        mergedInto: candidateBases,
+        remoteVerified,
+      });
     }
 
     const msg = `'${taskBranch}' 브랜치를 삭제하고 '${returnBranch}'로 이동했습니다.`;
     await this.ui.showInfo(msg);
+    await this.reportRemoteCleanup(taskBranch, remoteOutcome);
     return { status: 'success', branch: returnBranch, message: msg };
   }
 
@@ -638,6 +857,15 @@ export class WorkflowService {
     }
 
     const originalBranch = await this.git.getCurrentBranch();
+    try {
+      return await this.releaseDevelopIntoMaster(originalBranch);
+    } catch (err) {
+      await this.restoreBranchAfterError(originalBranch);
+      throw err;
+    }
+  }
+
+  private async releaseDevelopIntoMaster(originalBranch: string | null): Promise<WorkflowResult> {
     await this.syncBranch(this.config.developBranch);
     await this.syncBranch(this.config.masterBranch);
 
@@ -768,9 +996,13 @@ export class WorkflowService {
     }
 
     let finalBranch = targetBranch ?? undefined;
+    let remoteOutcome: RemoteCleanupOutcome = { kind: 'none' };
     if (ctx?.kind === 'mergeToDevelop' || ctx?.kind === 'mergeToMaster') {
       if (ctx.deleteSourceOnComplete) {
-        await this.cleanupTaskBranch(ctx.sourceBranch, false);
+        remoteOutcome = await this.cleanupTaskBranch(ctx.sourceBranch, {
+          force: false,
+          mergedInto: targetBranch ? [targetBranch] : [],
+        });
         if (
           ctx.kind === 'mergeToMaster' &&
           this.config.useDevelopBranch &&
@@ -793,6 +1025,9 @@ export class WorkflowService {
     const pushSuffix = pushed ? ' 및 푸시' : '';
     const msg = `충돌 해결 후 '${targetBranch ?? '현재 브랜치'}' 병합 커밋${pushSuffix}를 완료했습니다.`;
     await this.ui.showInfo(msg);
+    if (ctx) {
+      await this.reportRemoteCleanup(ctx.sourceBranch, remoteOutcome);
+    }
     return { status: 'success', branch: finalBranch, message: msg };
   }
 
@@ -849,22 +1084,37 @@ export class WorkflowService {
       return { status: 'noop', message: msg };
     }
 
-    const mergedCandidates: string[] = [];
+    const remoteVerified = await this.tryFetchRemote();
+    if (!remoteVerified) {
+      await this.ui.showWarning(
+        `원격('${this.config.remote}')과 동기화하지 못해 이번 정리에서는 원격 브랜치를 삭제하지 않습니다. 로컬 브랜치만 정리합니다.`
+      );
+    }
+
+    const mergedCandidates: BranchCleanupCandidate[] = [];
     for (const branch of localBranches) {
       if (branch === currentBranch || isProtectedBranch(branch, this.config)) {
         continue;
       }
-      let isMerged = false;
+      let containingBase: string | undefined;
       for (const base of existingBases) {
         const ahead = await this.git.getAheadCommits(base, branch);
         if (ahead.length === 0) {
-          isMerged = true;
+          containingBase = base;
           break;
         }
       }
-      if (isMerged) {
-        mergedCandidates.push(branch);
+      if (!containingBase) {
+        continue;
       }
+      // A branch without commits of its own (fresh or fast-forwarded) looks "merged" but may be work that
+      // has not started yet, so it is offered unchecked.
+      const noOwnCommits = await this.git.isOnFirstParentChain(containingBase, branch);
+      mergedCandidates.push(
+        noOwnCommits
+          ? { branch, preselected: false, note: NO_OWN_COMMITS_NOTE }
+          : { branch, preselected: true }
+      );
     }
 
     if (mergedCandidates.length === 0) {
@@ -880,14 +1130,27 @@ export class WorkflowService {
 
     const deleted: string[] = [];
     const failed: string[] = [];
+    const remoteNotes: string[] = [];
     for (const branch of selected) {
       try {
-        await this.cleanupTaskBranch(branch, false);
+        const outcome = await this.cleanupTaskBranch(branch, {
+          force: false,
+          mergedInto: existingBases,
+          remoteVerified,
+        });
         deleted.push(branch);
+        const note = remoteVerified ? this.describeRemoteCleanup(branch, outcome) : undefined;
+        if (note) {
+          remoteNotes.push(note);
+        }
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         failed.push(`${branch} (${detail})`);
       }
+    }
+
+    for (const note of remoteNotes) {
+      await this.ui.showWarning(note);
     }
 
     if (failed.length > 0) {

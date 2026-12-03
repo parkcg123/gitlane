@@ -12,6 +12,7 @@ import {
 } from '../src/conflictModel';
 import { GitClient } from '../src/git';
 import {
+  BranchCleanupCandidate,
   MergeTargetChoice,
   PendingConflictContext,
   StartBaseChoice,
@@ -108,8 +109,10 @@ class MockConflictUI implements WorkflowUI {
   async confirmDeleteTaskBranch(): Promise<boolean> {
     return true;
   }
-  async promptSelectBranchesToDelete(branches: string[]): Promise<string[] | undefined> {
-    return branches;
+  async promptSelectBranchesToDelete(
+    candidates: BranchCleanupCandidate[]
+  ): Promise<string[] | undefined> {
+    return candidates.map((candidate) => candidate.branch);
   }
   async confirmReleaseToMaster(): Promise<'release' | 'cancel'> {
     return 'release';

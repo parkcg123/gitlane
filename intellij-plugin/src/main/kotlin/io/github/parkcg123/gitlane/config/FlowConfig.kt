@@ -121,7 +121,8 @@ data class FlowConfig(
             }
 
             return try {
-                val raw = Files.readString(configPath, StandardCharsets.UTF_8)
+                // Editors on Windows often save JSON with a UTF-8 BOM, which the parser would reject.
+                val raw = Files.readString(configPath, StandardCharsets.UTF_8).removePrefix("﻿")
                 val parsed = SimpleJsonParser(raw).parseTopLevelValue()
                 if (parsed !is Map<*, *>) {
                     return LoadedFlowConfig(
@@ -129,7 +130,9 @@ data class FlowConfig(
                         warning = "$displayName 형식이 올바른 JSON 객체가 아닙니다. 기본 설정을 사용합니다.",
                     )
                 }
-                LoadedFlowConfig(config = mergeFromMap(FlowConfig(), parsed))
+                val warnings = mutableListOf<String>()
+                val config = mergeFromMap(FlowConfig(), parsed, warnings, displayName)
+                LoadedFlowConfig(config = config, warning = warnings.takeIf { it.isNotEmpty() }?.joinToString("\n"))
             } catch (e: Exception) {
                 val detail = e.message ?: e::class.java.simpleName
                 LoadedFlowConfig(
@@ -139,7 +142,26 @@ data class FlowConfig(
             }
         }
 
-        private fun mergeFromMap(base: FlowConfig, map: Map<*, *>): FlowConfig {
+        private const val MAX_SEPARATOR_LENGTH = 2
+        private val FORBIDDEN_SEPARATOR_CHARS = setOf('/', '~', '^', ':', '?', '*', '[', '\\')
+
+        /**
+         * A separator is embedded into the branch name, so it must itself be safe inside a Git ref.
+         */
+        fun isValidSeparator(separator: String): Boolean {
+            if (separator.isEmpty() || separator.length > MAX_SEPARATOR_LENGTH) return false
+            if (separator.any { it.code < 32 || it.code == 127 || it.isWhitespace() || it in FORBIDDEN_SEPARATOR_CHARS }) {
+                return false
+            }
+            return !separator.contains("..") && !separator.contains("@{")
+        }
+
+        private fun mergeFromMap(
+            base: FlowConfig,
+            map: Map<*, *>,
+            warnings: MutableList<String> = mutableListOf(),
+            sourceName: String = CONFIG_FILENAME,
+        ): FlowConfig {
             fun nonEmptyString(key: String): String? {
                 val value = map[key] as? String ?: return null
                 return value.trim().takeIf { it.isNotEmpty() }
@@ -147,13 +169,25 @@ data class FlowConfig(
 
             fun booleanOrNull(key: String): Boolean? = map[key] as? Boolean
 
+            val separator = when (val raw = nonEmptyString("separator")) {
+                null -> base.separator
+                else -> if (isValidSeparator(raw)) {
+                    raw
+                } else {
+                    warnings.add(
+                        "${sourceName}의 separator 값('$raw')은 브랜치 이름에 사용할 수 없어 '${base.separator}'를 사용합니다. (최대 ${MAX_SEPARATOR_LENGTH}자, 공백 및 / ~ ^ : ? * [ \\ .. 사용 불가)",
+                    )
+                    base.separator
+                }
+            }
+
             return FlowConfig(
                 useDevelopBranch = booleanOrNull("useDevelopBranch") ?: base.useDevelopBranch,
                 developBranch = nonEmptyString("developBranch") ?: base.developBranch,
                 masterBranch = nonEmptyString("masterBranch") ?: base.masterBranch,
                 remote = nonEmptyString("remote") ?: base.remote,
                 dateFormat = if (map["dateFormat"] == "YYYYMMDD") "YYYYMMDD" else base.dateFormat,
-                separator = nonEmptyString("separator") ?: base.separator,
+                separator = separator,
                 returnToDevelopAfterRelease = booleanOrNull("returnToDevelopAfterRelease")
                     ?: base.returnToDevelopAfterRelease,
                 useNoFastForwardMerge = booleanOrNull("useNoFastForwardMerge")

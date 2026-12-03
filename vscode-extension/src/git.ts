@@ -42,6 +42,13 @@ interface ExecResult {
   stderr: string;
 }
 
+export interface GitClientOptions {
+  /** Timeout for network commands (fetch / pull / push). Defaults to 120 seconds. */
+  networkTimeoutMs?: number;
+}
+
+export const DEFAULT_NETWORK_TIMEOUT_MS = 120_000;
+
 export class GitClient {
   private static readonly UNMERGED_STATUSES = new Set([
     'UU',
@@ -53,9 +60,16 @@ export class GitClient {
     'UD',
   ]);
 
-  constructor(private readonly cwd: string) {}
+  private readonly networkTimeoutMs: number;
 
-  private runRaw(args: string[]): Promise<ExecResult> {
+  constructor(
+    private readonly cwd: string,
+    options: GitClientOptions = {}
+  ) {
+    this.networkTimeoutMs = options.networkTimeoutMs ?? DEFAULT_NETWORK_TIMEOUT_MS;
+  }
+
+  private runRaw(args: string[], timeoutMs = 0): Promise<ExecResult> {
     return new Promise((resolve, reject) => {
       execFile(
         'git',
@@ -65,8 +79,12 @@ export class GitClient {
           env: {
             ...process.env,
             GIT_TERMINAL_PROMPT: '0',
+            // Read-only commands (status/diff) must not take the index lock opportunistically,
+            // otherwise background status refreshes can collide with the user's own git commands.
+            GIT_OPTIONAL_LOCKS: '0',
           },
           maxBuffer: 10 * 1024 * 1024,
+          timeout: timeoutMs,
         },
         (error, stdout, stderr) => {
           if (!error) {
@@ -74,7 +92,22 @@ export class GitClient {
             return;
           }
 
-          const nodeErr = error as NodeJS.ErrnoException & { code?: number | string };
+          const nodeErr = error as NodeJS.ErrnoException & {
+            code?: number | string;
+            killed?: boolean;
+          };
+          if (timeoutMs > 0 && nodeErr.killed) {
+            reject(
+              new GitError(
+                `원격 작업(git ${args.join(' ')})이 ${Math.round(timeoutMs / 1000)}초 안에 끝나지 않아 중단했습니다. 네트워크 연결이나 인증(SSH 키·자격 증명) 상태를 확인해 주세요.`,
+                args,
+                null,
+                stdout,
+                stderr
+              )
+            );
+            return;
+          }
           if (typeof nodeErr.code === 'number') {
             resolve({ exitCode: nodeErr.code, stdout, stderr });
             return;
@@ -95,8 +128,8 @@ export class GitClient {
     });
   }
 
-  private async runOrThrow(args: string[]): Promise<ExecResult> {
-    const res = await this.runRaw(args);
+  private async runOrThrow(args: string[], timeoutMs = 0): Promise<ExecResult> {
+    const res = await this.runRaw(args, timeoutMs);
     if (res.exitCode !== 0) {
       const detail = (res.stderr || res.stdout).trim() || `exit code ${res.exitCode}`;
       throw new GitError(
@@ -267,7 +300,7 @@ export class GitClient {
   }
 
   async fetch(remote: string): Promise<void> {
-    await this.runOrThrow(['fetch', remote, '--prune']);
+    await this.runOrThrow(['fetch', remote, '--prune'], this.networkTimeoutMs);
   }
 
   /**
@@ -293,10 +326,10 @@ export class GitClient {
   }
 
   async pullFastForwardOnly(remote: string, branch: string): Promise<void> {
-    await this.runOrThrow(['pull', '--ff-only', remote, branch]);
+    await this.runOrThrow(['pull', '--ff-only', remote, branch], this.networkTimeoutMs);
   }
 
-  private async getStashHeadOid(): Promise<string | null> {
+  async getStashHeadOid(): Promise<string | null> {
     const res = await this.runRaw(['rev-parse', '--verify', '-q', 'refs/stash']);
     if (res.exitCode !== 0) {
       return null;
@@ -305,11 +338,14 @@ export class GitClient {
     return oid.length > 0 ? oid : null;
   }
 
-  async stashPush(message: string): Promise<boolean> {
+  /**
+   * Stashes tracked + untracked changes. Returns the new stash commit id, or null when nothing was stashed.
+   */
+  async stashPush(message: string): Promise<string | null> {
     const before = await this.getStashHeadOid();
     await this.runOrThrow(['stash', 'push', '-u', '-m', message]);
     const after = await this.getStashHeadOid();
-    return after !== null && after !== before;
+    return after !== null && after !== before ? after : null;
   }
 
   async stashPop(): Promise<void> {
@@ -362,7 +398,7 @@ export class GitClient {
   }
 
   async push(remote: string, branch: string): Promise<void> {
-    await this.runOrThrow(['push', '-u', remote, branch]);
+    await this.runOrThrow(['push', '-u', remote, branch], this.networkTimeoutMs);
   }
 
   async deleteLocalBranch(branch: string, force = false): Promise<void> {
@@ -370,7 +406,7 @@ export class GitClient {
   }
 
   async deleteRemoteBranch(remote: string, branch: string): Promise<void> {
-    await this.runOrThrow(['push', remote, '--delete', branch]);
+    await this.runOrThrow(['push', remote, '--delete', branch], this.networkTimeoutMs);
   }
 
   async getAheadCommits(base: string, head: string): Promise<string[]> {
@@ -379,5 +415,30 @@ export class GitClient {
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
+  }
+
+  /**
+   * Returns true when `branch` (already contained in `base`) sits on the first-parent chain of `base`,
+   * i.e. the branch has no commits of its own (freshly created, or fast-forward merged).
+   * A branch merged with a merge commit (`--no-ff`) is reached only through a second parent and returns false.
+   */
+  async isOnFirstParentChain(base: string, branch: string): Promise<boolean> {
+    const chain = await this.runOrThrow(['rev-list', '--first-parent', base, `^${branch}`]);
+    const commits = chain.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (commits.length === 0) {
+      return true;
+    }
+    const oldest = commits[commits.length - 1];
+    const [parentRes, branchRes] = await Promise.all([
+      this.runRaw(['rev-parse', '--verify', '-q', `${oldest}^1`]),
+      this.runRaw(['rev-parse', '--verify', '-q', `${branch}^{commit}`]),
+    ]);
+    if (parentRes.exitCode !== 0 || branchRes.exitCode !== 0) {
+      return false;
+    }
+    return parentRes.stdout.trim() === branchRes.stdout.trim();
   }
 }

@@ -13,8 +13,12 @@ import io.github.parkcg123.gitlane.workflow.WorkflowEngine
 import io.github.parkcg123.gitlane.workflow.WorkflowResult
 import io.github.parkcg123.gitlane.workflow.WorkflowStatus
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 
 object WorkflowActionSupport {
+    /** Repository roots with a GitLane workflow currently running, to prevent overlapping git operations. */
+    private val runningRepoRoots: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     fun run(
         project: Project,
         title: String,
@@ -45,6 +49,17 @@ object WorkflowActionSupport {
                     } else {
                         null
                     }
+
+                val repoKey = repoRoot.toAbsolutePath().normalize().toString()
+                if (!runningRepoRoots.add(repoKey)) {
+                    IntelliJGitSupport.notify(
+                        project,
+                        "이미 GitLane 작업이 진행 중입니다. 현재 작업이 끝난 뒤 다시 실행해 주세요.",
+                        NotificationType.WARNING,
+                        effectiveLabel,
+                    )
+                    return
+                }
 
                 try {
                     val loaded = FlowConfig.loadWithWarning(repoRoot)
@@ -77,6 +92,7 @@ object WorkflowActionSupport {
                     val detail = e.message ?: e::class.java.simpleName
                     IntelliJGitSupport.notify(project, "GitLane 오류: $detail", NotificationType.ERROR, effectiveLabel)
                 } finally {
+                    runningRepoRoots.remove(repoKey)
                     IntelliJGitSupport.refreshIdeState(project, repoRoot)
                 }
             }

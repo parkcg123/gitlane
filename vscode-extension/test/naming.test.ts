@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import {
   CONFIG_FILENAME,
   DEFAULT_FLOW_CONFIG,
+  isValidSeparator,
   LOCAL_CONFIG_FILENAME,
   loadRepoConfig,
   resolveRepoConfigReadPath,
@@ -126,6 +127,48 @@ describe('loadRepoConfig', () => {
       assert.ok(malformed.warning);
       assert.equal(malformed.config.remote, 'upstream');
       assert.equal(malformed.config.developBranch, DEFAULT_FLOW_CONFIG.developBranch);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('loads config files saved with a UTF-8 BOM', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitlane-bom-'));
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, CONFIG_FILENAME),
+        `﻿${JSON.stringify({ developBranch: 'stage', separator: '-' })}`,
+        'utf8'
+      );
+      const loaded = loadRepoConfig(tmpDir);
+      assert.equal(loaded.warning, undefined);
+      assert.equal(loaded.config.developBranch, 'stage');
+      assert.equal(loaded.config.separator, '-');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects separators that are unsafe inside a git ref and falls back with a warning', () => {
+    assert.equal(isValidSeparator('_'), true);
+    assert.equal(isValidSeparator('-'), true);
+    assert.equal(isValidSeparator('__'), true);
+    assert.equal(isValidSeparator('.'), true);
+    for (const bad of ['/', ' ', 'a b', '___', '~', '^', ':', '?', '*', '[', '\\', '..', '\t']) {
+      assert.equal(isValidSeparator(bad), false, `separator '${bad}' should be rejected`);
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitlane-sep-'));
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, CONFIG_FILENAME),
+        JSON.stringify({ separator: '/', developBranch: 'stage' }),
+        'utf8'
+      );
+      const loaded = loadRepoConfig(tmpDir);
+      assert.equal(loaded.config.separator, DEFAULT_FLOW_CONFIG.separator);
+      assert.equal(loaded.config.developBranch, 'stage');
+      assert.ok(loaded.warning?.includes("separator 값('/')"));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

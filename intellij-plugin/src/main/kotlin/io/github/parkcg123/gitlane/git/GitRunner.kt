@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 class GitRunnerException(
     message: String,
@@ -27,43 +28,76 @@ data class MergeOutcome(
     val output: String,
 )
 
-class GitRunner(private val repoRoot: Path) {
-    private fun runRaw(vararg args: String): GitExecResult {
-        val command = listOf("git", *args)
+class GitRunner(
+    private val repoRoot: Path,
+    /** Timeout for network commands (fetch / pull / push). */
+    private val networkTimeoutMs: Long = DEFAULT_NETWORK_TIMEOUT_MS,
+) {
+    private fun runRaw(vararg args: String): GitExecResult = execute(args.toList(), timeoutMs = 0)
+
+    private fun execute(args: List<String>, timeoutMs: Long): GitExecResult {
+        val command = listOf("git") + args
         val process = try {
             ProcessBuilder(command)
                 .directory(repoRoot.toFile())
                 .apply {
                     environment()["GIT_TERMINAL_PROMPT"] = "0"
+                    // Read-only commands (status/diff) must not take the index lock opportunistically,
+                    // otherwise background status refreshes can collide with the user's own git commands.
+                    environment()["GIT_OPTIONAL_LOCKS"] = "0"
                 }
                 .start()
         } catch (e: IOException) {
             throw GitRunnerException(
                 "git 명령 실행에 실패했습니다: ${e.message}",
-                args.toList(),
+                args,
                 -1,
                 "",
                 e.message.orEmpty(),
             )
         }
+        // git never needs interactive input here; closing stdin prevents it from waiting on it.
+        runCatching { process.outputStream.close() }
 
         // Drain stdout and stderr concurrently so large outputs cannot deadlock the pipe buffer.
+        val stdoutFuture = CompletableFuture.supplyAsync {
+            process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+        }
         val stderrFuture = CompletableFuture.supplyAsync {
             process.errorStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
         }
-        val stdout = process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+
+        if (timeoutMs > 0) {
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                process.descendants().forEach { it.destroyForcibly() }
+                process.destroyForcibly()
+                throw GitRunnerException(
+                    "원격 작업(git ${args.joinToString(" ")})이 ${timeoutMs / 1000}초 안에 끝나지 않아 중단했습니다. 네트워크 연결이나 인증(SSH 키·자격 증명) 상태를 확인해 주세요.",
+                    args,
+                    -1,
+                    "",
+                    "",
+                )
+            }
+        } else {
+            process.waitFor()
+        }
+        val stdout = stdoutFuture.join()
         val stderr = stderrFuture.join()
-        val exitCode = process.waitFor()
-        return GitExecResult(exitCode, stdout, stderr)
+        return GitExecResult(process.exitValue(), stdout, stderr)
     }
 
-    private fun runOrThrow(vararg args: String): GitExecResult {
-        val res = runRaw(*args)
+    private fun runOrThrow(vararg args: String): GitExecResult = checkResult(args.toList(), runRaw(*args))
+
+    private fun runNetworkOrThrow(vararg args: String): GitExecResult =
+        checkResult(args.toList(), execute(args.toList(), networkTimeoutMs))
+
+    private fun checkResult(args: List<String>, res: GitExecResult): GitExecResult {
         if (res.exitCode != 0) {
             val detail = (res.stderr.ifBlank { res.stdout }).trim().ifBlank { "exit code ${res.exitCode}" }
             throw GitRunnerException(
                 "git ${args.joinToString(" ")} 실패: $detail",
-                args.toList(),
+                args,
                 res.exitCode,
                 res.stdout,
                 res.stderr,
@@ -164,7 +198,7 @@ class GitRunner(private val repoRoot: Path) {
     }
 
     fun fetch(remote: String) {
-        runOrThrow("fetch", remote, "--prune")
+        runNetworkOrThrow("fetch", remote, "--prune")
     }
 
     /**
@@ -190,10 +224,10 @@ class GitRunner(private val repoRoot: Path) {
     }
 
     fun pullFastForwardOnly(remote: String, branch: String) {
-        runOrThrow("pull", "--ff-only", remote, branch)
+        runNetworkOrThrow("pull", "--ff-only", remote, branch)
     }
 
-    private fun getStashHeadOid(): String? {
+    fun getStashHeadOid(): String? {
         val res = runRaw("rev-parse", "--verify", "-q", "refs/stash")
         if (res.exitCode != 0) {
             return null
@@ -201,11 +235,14 @@ class GitRunner(private val repoRoot: Path) {
         return res.stdout.trim().takeIf { it.isNotEmpty() }
     }
 
-    fun stashPush(message: String): Boolean {
+    /**
+     * Stashes tracked + untracked changes. Returns the new stash commit id, or null when nothing was stashed.
+     */
+    fun stashPush(message: String): String? {
         val before = getStashHeadOid()
         runOrThrow("stash", "push", "-u", "-m", message)
         val after = getStashHeadOid()
-        return after != null && after != before
+        return if (after != null && after != before) after else null
     }
 
     fun stashPop() {
@@ -244,7 +281,7 @@ class GitRunner(private val repoRoot: Path) {
     }
 
     fun push(remote: String, branch: String) {
-        runOrThrow("push", "-u", remote, branch)
+        runNetworkOrThrow("push", "-u", remote, branch)
     }
 
     fun deleteLocalBranch(branch: String, force: Boolean = false) {
@@ -252,7 +289,7 @@ class GitRunner(private val repoRoot: Path) {
     }
 
     fun deleteRemoteBranch(remote: String, branch: String) {
-        runOrThrow("push", remote, "--delete", branch)
+        runNetworkOrThrow("push", remote, "--delete", branch)
     }
 
     fun getAheadCommits(base: String, head: String): List<String> {
@@ -264,7 +301,32 @@ class GitRunner(private val repoRoot: Path) {
             .toList()
     }
 
+    /**
+     * Returns true when `branch` (already contained in `base`) sits on the first-parent chain of `base`,
+     * i.e. the branch has no commits of its own (freshly created, or fast-forward merged).
+     * A branch merged with a merge commit (`--no-ff`) is reached only through a second parent and returns false.
+     */
+    fun isOnFirstParentChain(base: String, branch: String): Boolean {
+        val commits = runOrThrow("rev-list", "--first-parent", base, "^$branch")
+            .stdout
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        if (commits.isEmpty()) {
+            return true
+        }
+        val parent = runRaw("rev-parse", "--verify", "-q", "${commits.last()}^1")
+        val tip = runRaw("rev-parse", "--verify", "-q", "$branch^{commit}")
+        if (parent.exitCode != 0 || tip.exitCode != 0) {
+            return false
+        }
+        return parent.stdout.trim() == tip.stdout.trim()
+    }
+
     companion object {
+        const val DEFAULT_NETWORK_TIMEOUT_MS: Long = 120_000
+
         fun hasMergeHeadFile(startPath: Path): Boolean {
             val gitDir = resolveGitDir(startPath) ?: return false
             return Files.isRegularFile(gitDir.resolve("MERGE_HEAD"))
