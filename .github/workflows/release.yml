@@ -54,7 +54,9 @@ jobs:
           name: vscode-extension-vsix
           path: vscode-extension/*.vsix
 
+      # Marketplace publishing only happens for version tags; manual runs stop after building artifacts.
       - name: Publish to Visual Studio Marketplace
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
@@ -65,6 +67,7 @@ jobs:
           npx --yes @vscode/vsce publish --packagePath *.vsix -p "$VSCE_PAT"
 
       - name: Publish to Open VSX Registry
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
@@ -112,6 +115,7 @@ jobs:
           path: intellij-plugin/build/distributions/*.zip
 
       - name: Publish to JetBrains Marketplace
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           JETBRAINS_MARKETPLACE_TOKEN: ${{ secrets.JETBRAINS_MARKETPLACE_TOKEN }}
         run: |
