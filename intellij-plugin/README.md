@@ -7,6 +7,12 @@ VS Code 확장과 동일한 스펙(`../spec/workflow-spec.md`, `.git/gitlane.jso
 * **JDK 21**
 * **IntelliJ IDEA** `2024.2+` (`Git4Idea` 번들 플러그인 활성)
 
+> Gradle 자체도 JDK 21로 실행해야 합니다. 기본 JDK가 25 이상이면 Kotlin Gradle 플러그인(2.0.x)이 Java 버전을 인식하지 못해 빌드 시작 단계에서 실패합니다. 이 경우 `JAVA_HOME`을 JDK 21로 지정해 실행하세요.
+>
+> ```bash
+> JAVA_HOME=$(/usr/libexec/java_home -v 21) ./gradlew test   # macOS 예시
+> ```
+
 ## 주요 구성
 
 * `io.github.parkcg123.gitlane.config.FlowConfig` — `.git/gitlane.json` (및 기존 `.gitlane.json`) 설정 및 유효성 검사 로더
@@ -22,7 +28,7 @@ VS Code 확장과 동일한 스펙(`../spec/workflow-spec.md`, `.git/gitlane.jso
 ```bash
 ./gradlew test          # 단위 테스트 및 임시 Git 저장소 통합 테스트
 ./gradlew runIde        # 테스트용 IntelliJ 샌드박스 IDE 실행
-./gradlew buildPlugin   # build/distributions/gitlane-intellij-0.6.0.zip 생성
+./gradlew buildPlugin   # build/distributions/gitlane-intellij-0.7.0.zip 생성
 ```
 
 ## 메뉴 및 UI 위치

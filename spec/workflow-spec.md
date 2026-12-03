@@ -25,7 +25,7 @@
 
 1. 저장소 `.git/gitlane.json` (최우선 — 워킹 트리에 노출되지 않는 로컬 저장소 설정; worktree는 공통 gitdir 기준)
 2. 저장소 루트의 `.gitlane.json` (기존 파일 읽기 전용 하위 호환)
-3. IDE 확장/플러그인 설정 (`gitlane.*`)
+3. IDE 설정 — **VS Code 전용** (`gitlane.*` 사용자/워크스페이스 설정). IntelliJ에는 IDE 전역 설정이 없으며, **Settings → Tools → GitLane** 화면이 저장소 설정 파일(1번)을 직접 편집합니다.
 4. 기본값:
    * `useDevelopBranch`: `true`
    * `developBranch`: `"develop"`
@@ -35,6 +35,11 @@
    * `separator`: `"_"`
    * `returnToDevelopAfterRelease`: `true`
    * `useNoFastForwardMerge`: `true`
+
+* **설정 파일 읽기 규칙**:
+  * UTF-8 BOM으로 시작하는 파일도 정상적으로 읽습니다.
+  * `separator`는 브랜치 이름에 그대로 들어가므로 최대 2자이며, 공백·제어문자·Git ref 금지 문자(`/`, `~`, `^`, `:`, `?`, `*`, `[`, `\`)·`..`·`@{`를 포함할 수 없습니다. 위반 시 기본값 `_`를 사용하고 경고합니다.
+  * JSON 형식 오류 시 기본 설정으로 대체하고 경고합니다.
 
 ---
 
@@ -50,11 +55,11 @@
   * `useDevelopBranch: false`인 경우에는 묻지 않고 바로 `master`를 기준으로 삼습니다.
 * **사전 검사 (Pre-flight)**:
   1. 진행 중인 머지(`MERGE_HEAD`) 또는 리베이스(`rebase-merge`/`rebase-apply`)가 있으면 중단하고 안내합니다.
-  2. 미커밋 변경사항(dirty working tree)이 있으면 선택지를 제공합니다:
-     * `"임시 저장(Stash) 후 진행"` → `git stash push -u -m "gitlane: auto-stash before startTask"`
-     * `"취소"`
+  2. 미커밋 변경사항(dirty working tree)이 있으면 감지된 파일 목록(최대 10개)을 보여주고 선택지를 제공합니다:
+     * `"임시 저장(Stash) 후 진행"` → Stash 이름 입력(기본값 `gitlane: auto-stash (<현재 브랜치>, <YYYYMMDD>)`) 후 `git stash push -u -m "<이름>"`
+     * `"취소"` (Stash하지 않고 종료)
 * **실행 절차**:
-  1. 원격(`remote`)이 있으면 `git fetch <remote>` 수행.
+  1. 원격(`remote`)이 있으면 `git fetch <remote> --prune` 수행.
   2. 로컬에 `develop`이 없으면 원격 추적 브랜치에서 생성 후 체크아웃.
   3. `git checkout <develop>` 후 원격 `develop`이 존재하면 `git pull --ff-only <remote> <develop>` (분기 시 친화적 한국어 복구 안내).
   4. 사용자에게 작업명 입력을 요청 (실시간으로 `YYYYMMDD_작업명` 미리보기 및 유효성 검사 표시).
@@ -62,7 +67,10 @@
      * `"기존 브랜치로 이동"` 선택 시 해당 브랜치로 `checkout`.
      * `"취소"` 선택 시 종료.
   6. `git checkout -b <taskBranch>` 실행.
-  7. 사전 검사에서 자동 Stash를 수행했다면 `"임시 저장(Stash)한 변경사항을 '<taskBranch>' 브랜치로 바로 복원(Stash Pop)할까요?"` 확인 후 `git stash pop` 실행(충돌 시 경고 안내).
+  7. 사전 검사에서 자동 Stash를 수행했다면 `"임시 저장(Stash)한 변경사항을 '<taskBranch>' 브랜치로 바로 복원(Stash Pop)할까요?"` 확인 후 `git stash pop` 실행(충돌 시 경고 안내). 복원을 거절하면 Stash 이름을 안내합니다.
+* **취소·실패 시 복원 (자동 Stash를 수행한 경우)**:
+  * 작업명 입력 취소, 작업명 검증 실패, 기존 브랜치 이동 취소, 실행 중 오류(예: 기준 브랜치 `--ff-only` 동기화 실패) 시 원래 브랜치로 돌아간 뒤 자동 Stash를 그 브랜치에 다시 복원(`stash pop`)합니다. 오류는 원래 메시지 그대로 표시합니다.
+  * 다음 경우에는 자동 복원하지 않고 Stash 이름을 안내합니다: 원래 브랜치로 돌아갈 수 없음(Detached HEAD에서 시작, 브랜치 삭제됨), Stash 목록 최상단이 GitLane이 만든 Stash가 아님, 복원 중 충돌.
 
 ### ② 작업 반영 (`mergeToDevelop`)
 
@@ -80,7 +88,8 @@
 * **순차 병합 및 충돌 이어하기 (`develop + master` 선택 시)**:
   * `develop`에 있던 다른 미배포 커밋이 `master`로 섞이지 않도록, **작업 브랜치 → `develop`**, **작업 브랜치 → `master`** 순으로 각각 병합·푸시합니다.
   * 첫 번째 대상(`develop`)에서 충돌이 발생하면 `PendingConflictContext.remainingTargets`에 남은 대상(`["master"]`)을 저장하고, 충돌 해결 완료(`continueMerge`) 직후 남은 대상 병합을 자동으로 이어서 진행합니다.
-  * `브랜치 삭제` 선택 시 마지막 대상 병합이 끝난 상태에서 로컬(`-d`) 및 원격 작업 브랜치를 삭제한 뒤(`returnToDevelopAfterRelease`가 `true`이면 `develop`으로 복귀) 마무리합니다.
+  * `브랜치 삭제` 선택 시 마지막 대상 병합이 끝난 상태에서 로컬(`-d`) 및 원격 작업 브랜치를 삭제한 뒤(`returnToDevelopAfterRelease`가 `true`이면 `develop`으로 복귀) 마무리합니다. 원격 삭제는 **§8 원격 작업 브랜치 삭제 규칙**을 따릅니다.
+* **오류 시 복귀**: 실행 중 예기치 않은 오류(동기화 실패, 푸시 거절 등)가 발생하면 작업 브랜치로 돌아간 뒤 오류를 표시합니다(§8).
 
 ### 작업 브랜치 삭제 (`deleteTaskBranch`)
 
@@ -90,9 +99,10 @@
   2. Detached HEAD 상태이거나 보호 브랜치이면 차단합니다.
   3. 미커밋 변경사항이 있으면 차단합니다.
 * **실행 절차**:
-  1. 로컬 `develop` 또는 `master`에 이미 모두 반영되었는지 확인합니다.
-  2. 이미 반영된 브랜치면 안전 삭제(`git branch -d`), 미병합 커밋이 남아 있으면 커밋 수를 경고한 뒤 사용자 승인 시 강제 삭제(`git branch -D`)를 수행합니다.
-  3. 원격 작업 브랜치가 존재하면 best-effort로 함께 삭제하고 기준 브랜치(`develop` 또는 `master`)로 복귀합니다.
+  1. 원격이 있으면 `git fetch <remote> --prune`을 시도합니다(실패해도 계속 진행하되 원격 삭제는 하지 않음).
+  2. 로컬 `develop` 또는 `master`에 이미 모두 반영되었는지 확인합니다.
+  3. 이미 반영된 브랜치면 안전 삭제(`git branch -d`), 미병합 커밋이 남아 있으면 커밋 수를 경고한 뒤 사용자 승인 시 강제 삭제(`git branch -D`)를 수행합니다.
+  4. 원격 작업 브랜치는 §8 규칙에 따라 삭제합니다. 강제 삭제(`-D`)를 승인한 경우에는 원격도 확인 없이 삭제합니다(승인 대화상자에 원격 삭제가 명시됨). 이후 기준 브랜치(`develop` 또는 `master`)로 복귀합니다.
 
 ### ③ 운영 반영 (`releaseToMaster`)
 
@@ -113,6 +123,7 @@
   8. 충돌 발생 시 **충돌 가드레일**로 전환 (`targetBranch: master`, `sourceBranch: develop`, `returnBranch: originalBranch ?? develop`, `deleteSourceOnComplete: false`).
   9. 병합 성공 + 원격 존재 시 `git push <remote> <master>`.
   10. `returnToDevelopAfterRelease`가 `true`이면 `git checkout <develop>`으로 복귀.
+* **오류 시 복귀**: 실행 중 예기치 않은 오류가 발생하면 원래 브랜치(`originalBranch`)로 돌아간 뒤 오류를 표시합니다(§8).
 
 ---
 
@@ -180,9 +191,28 @@
 
 * **완료된 작업 브랜치 일괄 정리 (`cleanupMergedBranches`)**:
   * 메뉴 최하단 `도구 / 설정` 구분선 아래에 1회 표시됩니다.
+  * 원격이 있으면 먼저 `git fetch <remote> --prune`을 시도합니다. 실패하면 경고 후 이번 정리에서는 원격 브랜치를 삭제하지 않고 로컬만 정리합니다.
   * 현재 체크아웃 브랜치와 보호 브랜치(`develop`, `master`)를 제외하고, 로컬 보호 브랜치 중 하나에 이미 모든 커밋이 반영(`ahead == 0`)된 작업 브랜치만 후보로 나열합니다.
-  * 다중 선택 체크박스(기본 전체 선택)로 선택한 브랜치만 안전 삭제(`git branch -d` + 원격 best-effort 삭제)합니다.
+  * 다중 선택 체크박스로 선택한 브랜치만 안전 삭제(`git branch -d`)하고, 원격은 §8 규칙에 따라 삭제합니다.
+  * **기본 선택 규칙**: 병합 커밋으로 반영된 브랜치는 기본 선택합니다. 자체 커밋이 없는 브랜치(기준 브랜치의 first-parent 이력 위에 있는 브랜치 — 막 만든 새 브랜치 또는 fast-forward 병합된 브랜치)는 아직 시작하지 않은 작업일 수 있으므로 `자체 커밋 없음 (새 브랜치이거나 fast-forward 병합)` 안내와 함께 **기본 해제**합니다.
 * **저장소 설정 자동 감지 및 생성 (`initConfig` / IntelliJ `Settings → Tools → GitLane`)**:
   * `.git/gitlane.json`(또는 기존 루트 `.gitlane.json`)이 이미 있으면 에디터에서 바로 엽니다.
   * 없으면 저장소의 로컬/원격 `develop`, `master`, `main` 존재 여부를 자동 감지(`detectRecommendedConfig`)하여 2단계 모드 또는 운영 직행 모드(`useDevelopBranch: false`, `masterBranch: "main" | "master"`)를 추천하고 `.git/gitlane.json`을 생성합니다.
   * IntelliJ에서는 **Settings → Tools → GitLane** 네이티브 설정 UI(`GitLaneConfigurable`)에서도 저장소별 설정 편집 및 `브랜치 자동 감지`를 제공합니다.
+
+---
+
+## 8. 공통 안전 규칙
+
+* **원격 작업 브랜치 삭제 규칙**:
+  * 로컬 작업 브랜치를 삭제한 뒤, 원격 작업 브랜치(`<remote>/<task>`)의 팁이 **원격 기준 브랜치**(`<remote>/<develop|master>`, 병합한 대상 중 하나)에 이미 포함된 경우에만 `git push <remote> --delete <task>`로 삭제합니다.
+  * 원격 작업 브랜치에 기준 브랜치에 없는 커밋이 있으면(다른 PC나 팀원이 푸시한 작업, 또는 로컬 기준 브랜치에만 병합하고 푸시하지 않은 경우) 원격은 남기고 `"원격 '<remote>/<task>'에 병합되지 않은 커밋 N개가 있어 원격 브랜치는 삭제하지 않았습니다."`로 경고합니다.
+  * 원격 동기화에 실패했거나 원격 기준 브랜치가 없어 판단할 수 없으면 원격은 남기고 경고합니다.
+  * 원격 삭제 자체가 실패하면 실패 사유를 경고합니다(로컬 삭제는 유지).
+  * 예외: `deleteTaskBranch`의 강제 삭제(`-D`)를 사용자가 승인한 경우.
+* **오류 시 원래 브랜치 복귀** (`mergeToDevelop`, `releaseToMaster`):
+  * 예기치 않은 오류가 발생하면 시작한 브랜치로 돌아간 뒤 원래 오류를 표시합니다.
+  * 진행 중인 머지가 있거나(충돌 가드레일이 처리), 워킹 트리가 깨끗하지 않거나, 원래 브랜치가 없으면 복귀하지 않습니다. 복귀 실패는 원래 오류를 가리지 않습니다.
+* **네트워크 타임아웃**: `fetch`, `pull`, `push`, 원격 브랜치 삭제는 120초 안에 끝나지 않으면 중단하고 `"원격 작업(git ...)이 120초 안에 끝나지 않아 중단했습니다. 네트워크 연결이나 인증(SSH 키·자격 증명) 상태를 확인해 주세요."`를 표시합니다. 로컬 명령에는 타임아웃을 두지 않습니다.
+* **잠금 충돌 방지**: 모든 git 명령은 `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0` 환경에서 실행합니다. 상태바 갱신용 `git status`가 `index.lock`을 잡지 않도록 하기 위함입니다.
+* **동시 실행 방지**: 같은 저장소에서 GitLane 작업이 진행 중이면 다른 GitLane 작업 실행을 막고 `"이미 GitLane 작업이 진행 중입니다. 현재 작업이 끝난 뒤 다시 실행해 주세요."`를 안내합니다. 저장소가 다르면 동시에 실행할 수 있습니다.

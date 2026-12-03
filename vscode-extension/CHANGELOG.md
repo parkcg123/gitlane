@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.7.0] - 2026-12-03
+
+### Changed
+- Remote task branches are deleted only when their tip is already contained in the merged base branch on the remote (`<remote>/<base>`). If the remote branch has commits pushed from elsewhere, or the merge exists only in an unpushed local base branch, the remote branch is kept and a warning explains why. Remote deletion failures are now reported instead of being silently ignored.
+- `deleteTaskBranch` and `cleanupMergedBranches` fetch the remote first; if the remote cannot be synchronized, remote branches are not deleted.
+- `cleanupMergedBranches` leaves branches without commits of their own (freshly created or fast-forward merged) unchecked by default, with a hint.
+- `① 작업 시작 (startTask)`: when the task is cancelled (task name, existing-branch prompt) or fails (e.g. base branch sync), GitLane returns to the original branch and restores the auto-stash there. When restoring onto the new task branch is declined, the stash name is shown.
+- `② 작업 반영` and `③ 운영 반영` return to the original branch when an unexpected error occurs (skipped while a merge is in progress or the working tree is dirty).
+- Network git commands (`fetch`, `pull`, `push`, remote branch deletion) time out after 120 seconds with a clear message instead of hanging.
+- All git commands run with `GIT_OPTIONAL_LOCKS=0`, so background status refreshes no longer contend with your own git commands for `index.lock`.
+- Running a second GitLane workflow on the same repository while one is in progress is now blocked.
+- Repository config: invalid `separator` values (whitespace, Git ref forbidden characters, longer than 2 characters) fall back to `_` with a warning, and files saved with a UTF-8 BOM are loaded correctly.
+- Repository config is stored in `.git/gitlane.json` instead of the working tree (`.gitlane.json` in the repository root is still read for backward compatibility).
+- `① 작업 시작` lists the uncommitted files and lets you name the auto-stash (default `gitlane: auto-stash (<branch>, <YYYYMMDD>)`).
+
 ## [0.6.0] - 2026-11-24
 
 ### Added
